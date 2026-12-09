@@ -1,9 +1,9 @@
-"""300英雄宅基地签到 - 异步 API 层
+"""300英雄宅基地 - 异步 API 层（完整版）
 
-移植自 sb-universe 项目（原实现基于 requests 同步请求），改为 aiohttp 异步实现，
-仅保留签到相关接口，去掉发帖/点赞/关注等社区任务逻辑。
+移植自 sb-universe 项目（原实现基于 requests 同步请求），改为 aiohttp 异步实现。
+覆盖签到、发帖、浏览、点赞、收藏、评论、关注、购买、共鸣引擎、分享、战绩查询与领奖。
 
-接口与参数均来自前端源码逆向与实测抓包，注意前端枚举名与服务器实际用途不符，
+接口与参数均来自前端源码逆向与实测抓包。注意前端枚举名与服务器实际用途不符，
 此处按**实际用途**命名常量（详见 sb-universe 项目的 msgid.py 注释）。
 
 依赖：aiohttp（AstrBot 已内置）
@@ -19,12 +19,38 @@ from typing import Any, Optional
 import aiohttp
 
 # ==================== 接口常量 ====================
-MSGID_ACCOUNT_LOGIN = 1004      # 验证 Token / 登录
-MSGID_GET_TASK_LIST = 1072      # 获取任务列表（task_config / task_info）
-MSGID_SIGN_IN = 1073            # 签到（原枚举 RECEIVE_TASK_REWARD，仅需 unique_id）
-MSGID_CLAIM_REWARD = 1074       # 领取任务奖励（原枚举 GET_BAG_LIST，task_id_list 逗号分隔批量）
+# 账号 / 任务
+MSGID_ACCOUNT_LOGIN = 1004        # 验证 Token / 登录
+MSGID_GET_ROLE_INFO = 1009        # 查询战绩（AccountID/Guid/RoleName/RoleID）
+MSGID_GET_USER_INFO = 1011        # 查询历史战绩（RoleID/MatchType/SearchIndex）
+MSGID_GET_TASK_LIST = 1072        # 获取任务列表（task_config / task_info / daily_sign）
+MSGID_SIGN_IN = 1073              # 签到（原枚举 RECEIVE_TASK_REWARD，仅需 unique_id）
+MSGID_CLAIM_REWARD = 1074         # 领取任务奖励（原枚举 GET_BAG_LIST，逗号分隔批量）
+MSGID_TASK_ACTION = 1116          # 任务动作（action: resonance_game / record_share）
+
+# 帖子
+MSGID_UPLOAD_IMAGE = 1016         # 上传图片（unique_id + img_key + img_type + img_bas64）
+MSGID_PUBLISH_POST = 1017         # 发帖 / 转发（from_post）
+MSGID_LIKE_POST = 1018            # 点赞（like_type: 1=赞 2=取消）
+MSGID_COLLECT_POST = 1023         # 收藏（collect_type: 1=收藏 2=取消）
+MSGID_COMMENT_POST = 1028         # 评论（原枚举 GET_PERSONAL_POSTS）
+MSGID_GET_FANS_LIST = 1027        # 我的发布列表（参数 unique_id + other_unique_id + pages）
+MSGID_GET_POST_LIST = 1033        # 社区帖子列表（作者 = 帖子的 unique_id 字段）
+MSGID_VIEW_POST = 1056            # 浏览帖子（post_id）
+MSGID_DELETE_POST = 1085          # 删除（type=1 删帖 / 2、3 删回复）
+
+# 社交 / 商城
+MSGID_FOLLOW = 1029               # 关注/取关（follow_id + follow_type 1/2）
+MSGID_BUY_ITEM = 1068             # 购买道具（shop_item_id=26, address_id=0）
 
 DEFAULT_API_BASE_URL = "https://300zjd.tygms.cn/"
+
+# 写操作：请求超时后不重试，避免重复执行
+_WRITE_MSGIDS = {
+    MSGID_UPLOAD_IMAGE, MSGID_PUBLISH_POST, MSGID_LIKE_POST, MSGID_COLLECT_POST,
+    MSGID_COMMENT_POST, MSGID_FOLLOW, MSGID_BUY_ITEM, MSGID_SIGN_IN,
+    MSGID_CLAIM_REWARD, MSGID_DELETE_POST, MSGID_TASK_ACTION,
+}
 
 # 请求头：与原项目保持一致，伪装成游戏内嵌浏览器
 HEADERS = {
@@ -42,8 +68,32 @@ HEADERS = {
     ),
 }
 
-# 写操作：请求超时后不重试，避免重复执行（签到/领奖本身幂等，但保持原有防护策略）
-_WRITE_MSGIDS = {MSGID_SIGN_IN, MSGID_CLAIM_REWARD}
+# 任务动作标识（实测确认）
+RESONANCE_ACTION = "resonance_game"
+SHARE_ACTION_RECORD = "record_share"
+
+# 图文帖任务用内置图片：程序生成的 256x256 蓝色渐变 PNG（无外部依赖、无隐私内容）
+TASK_POST_IMAGE_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAIAAADTED8xAAAFBklEQVR42u3TB5sIBByA8f9nEGVTtsO5w9mbs/c88+x59t6cvQkl"
+    "QqSUCCWFKCkRIkV9m/7f432f5/cVfjHw8H8SVgw49K+ElQHeSFgx4OAbCSsDvJawov/B1xJW9D/wj4RlAMED7P9bwsoArySs6Lf/"
+    "lYQV/fb9JWEZQPAAe19KWFG696WElQFeSFhRuueFhJUB/pSwonT3cwkr+u5+LmFlgGcSVvTd9UzCygBPJazos/OphJUB/pCwMsAT"
+    "CSv67HgiYWWAxxJW9N7+WMLKAL9LWAYQPEDlIwkrelU+krCi17bfJKwM8KuEZQDBA2x9KGFFz60PJazoueUXCcsAogd4IGFFj80P"
+    "JKwM8LOEFT02/SRhGUD0APclrOi+8b6ElQHuSVjRfcM9CSsD/ChhZYC7ElZ0W39XwsoAdySs6LbujoSVAW5LWNF13W0JK7qu/UHC"
+    "MoDgAdZ8L2FlgFsSVnRZc0vCii6rv5OwDCB4gFU3JazovOqmhJUBvpWwovPKbyQsAwgeYMUNCSs6rbghYWWA6xJWdFp+XcLKANck"
+    "rOi47JqElQG+lrAywFUJKzouvSphZYArElZ0WHJFwsoAX0lYBhA8wOLLEla0X3xZwor2i76UsDLAFxKWAQQPUHFJwoqSiksSVpQs"
+    "/FzCMoDoAT6TsKJkwUUJK9otuChhRbv5n0pYBhA9wAUJK9rOuyBhZYDzEla0nXtewsoAn0hYGeCchBVt5pyTsDLAWQkr2sw+K2Fl"
+    "gDMSVhTPPiNhRfGsjyWsDHBaworimaclrAxwSsKKopmnJKwomvGRhGUAwQNMPylhRevpJyWsDPChhBWtp30gYRlA8ADlJySsKCw/"
+    "IWFlgOMSVhROPS5hZYBjEla0mnJMwsoA70tYGeCohBWtJh+VsDLAEQkrWk46ImFlgMMSlgEEDzDxkISVAQ5KWNFiwkEJKwMckLAM"
+    "IHiAsv0SVhSU7ZewomD8PgnLAKIH2CthRcG4PRJWNB+3R8KK5mN3S1gGED3ALgkrmo3ZJWFlgJ0SVjQbvVPCygA7JKwMsF3Ciqaj"
+    "tktYGaBSwoqmIyslrAywTcKKJiO3SVgZZMRWCSsDbJGwosnwLRJWBtgsYUXj4ZslrGg8bJOEZQDBAwzdKGFFo6EbJawMsEHCikZD"
+    "1ktYBhA8wOB1ElY0HLxOwsoAayWsaDhorYSVAdZIWNFw4GoJKxoMXC1hZYBVElY0GLBKwsoAKyWseK//SgkrA6yQsAwgeIB+yyWs"
+    "DLBMwop3S5dJWBlgqYRlAMED9F0iYUX9vkskrKjfZ7GEZQDRAyySsKJ+7woJK+r1rpCwol6vhRKWAUQPsEDCiro9F0hYGWC+hBV1"
+    "e8yTsAwgeoC5ElbU6T5XwsoAcySsqNNtjoSVAWZLWFG722wJK2p3nSVhZYCZElbU7jJTwsoAMySsqNVlhoQVtTpPl7AMIHiATtMk"
+    "rAxQLmFFzU7lElbU7DhVwjKA4AE6TJGwokaHKRJWBpgsYUWN9pMlrAwwScKKGiUTJayoXjJRwsoAEySsqN5ugoSVAcokrHinbZmE"
+    "lQHGS1gGEDxAm3ESVgYYK2HF28VjJawMMEbCMoDgAYpGS1hRrWi0hBXVWo+SsDLASAnLAIIHKBwhYUXVwhESVlRtNVzCMoDoAYZJ"
+    "WPFWy2ESVgYYKmHFWy2GSFgGED3AYAkrqhQMlrAywCAJK6o0HyRhZYCBEpYBhPY/FSAslgiJ1T8AAAAASUVORK5CYII="
+)
+TASK_POST_IMAGE_TYPE = "png"
 
 logger = logging.getLogger("astrbot")
 
@@ -61,6 +111,7 @@ class NetworkError(SBError):
     """网络异常（连接失败/超时）"""
 
 
+# ==================== 工具 ====================
 def _parse_msg(msg: Any) -> Any:
     """解析响应中的 MSG 字段，兼容 dict 与 JSON 字符串两种格式"""
     if isinstance(msg, str):
@@ -69,6 +120,22 @@ def _parse_msg(msg: Any) -> Any:
         except (json.JSONDecodeError, TypeError):
             return None
     return msg
+
+
+def _extract_items(response: Any) -> list[dict]:
+    """提取列表类接口条目，兼容三种格式：
+    1. 数组 [ {...} ]
+    2. 对象映射 {"1": {...}}
+    3. 带 RES 包装的 {"RES":0, "1": {...}}（跳过 RES/ERR/MSG）
+    """
+    if isinstance(response, list):
+        return [v for v in response if isinstance(v, dict)]
+    if isinstance(response, dict):
+        return [
+            v for k, v in response.items()
+            if k not in ("RES", "ERR", "MSG") and isinstance(v, dict)
+        ]
+    return []
 
 
 def _merge_task_ids(task_ids) -> str:
@@ -80,7 +147,7 @@ class SBClient:
     """300英雄宅基地 API 客户端（异步）
 
     用法：
-        async with SBClient(**opts) as client:
+        async with SBClient(...) as client:
             profile = await fetch_profile(client, token)
     """
 
@@ -114,26 +181,23 @@ class SBClient:
         if self._session and not self._session.closed:
             await self._session.close()
 
+    @staticmethod
+    def _payload(msgid: int, data: dict, token: str) -> dict:
+        payload = dict(data)
+        payload["token"] = token
+        payload["msgid"] = msgid
+        return payload
+
     async def request(self, msgid: int, data: dict, token: str) -> dict:
         """发送接口请求
-
-        Args:
-            msgid: 接口号
-            data: 业务参数
-            token: 账号 token
-
-        Returns:
-            服务器返回的 JSON（dict）
 
         Raises:
             NetworkError: 网络异常 / 重试耗尽
             SBError: 响应格式异常
         """
-        payload = dict(data)
-        payload["token"] = token
-        payload["msgid"] = msgid
-
+        payload = self._payload(msgid, data, token)
         last_error: Optional[Exception] = None
+
         for attempt in range(1, self.max_retries + 1):
             try:
                 session = await self._get_session()
@@ -162,13 +226,27 @@ class SBClient:
 
         raise last_error if isinstance(last_error, SBError) else NetworkError("请求失败")
 
+    async def send_no_wait(self, msgid: int, data: dict, token: str, timeout: float = 5.0) -> None:
+        """发出请求但不等待结果（删除等清理操作），异常忽略不重试"""
+        try:
+            session = await self._get_session()
+            async with session.post(
+                self.base_url,
+                json=self._payload(msgid, data, token),
+                headers=HEADERS,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                await resp.read()
+        except Exception as e:
+            logger.debug(f"[SB] send_no_wait 忽略异常 (msgid={msgid}): {e}")
 
-# ==================== 业务接口 ====================
+
+# ==================== 账号 ====================
 async def fetch_profile(client: SBClient, token: str) -> dict:
     """验证 token 并获取角色信息
 
     Returns:
-        {"unique_id": str, "role_name": str, "role_id": str}
+        {"unique_id", "role_name", "role_id", "account_id", "guid"}
 
     Raises:
         TokenInvalidError: token 无效/过期
@@ -187,19 +265,216 @@ async def fetch_profile(client: SBClient, token: str) -> dict:
         "unique_id": str(msg["UniqueId"]),
         "role_name": str(msg.get("JumpwRoleName") or "未知角色"),
         "role_id": str(msg.get("JumpwRoleId") or ""),
+        "account_id": str(msg.get("JumpwUID") or ""),
+        "guid": str(msg.get("JumpwGuid") or ""),
     }
 
 
 async def sign_in(client: SBClient, token: str, unique_id: str) -> bool:
-    """执行每日签到
-
-    Returns:
-        True 表示签到成功；False 表示服务器未接受（通常是今日已签到）
-    """
+    """签到（领取签到礼包）"""
     response = await client.request(MSGID_SIGN_IN, {"unique_id": unique_id}, token)
     return response.get("RES") == 0
 
 
+async def play_resonance_game(client: SBClient, token: str) -> bool:
+    """游玩共鸣引擎（任务动作上报）"""
+    response = await client.request(MSGID_TASK_ACTION, {"action": RESONANCE_ACTION}, token)
+    return response.get("RES") == 0
+
+
+async def share_action(client: SBClient, token: str, action: str) -> bool:
+    """上报分享类任务动作（如 record_share 分享战绩）"""
+    response = await client.request(MSGID_TASK_ACTION, {"action": action}, token)
+    return response.get("RES") == 0
+
+
+# ==================== 战绩 ====================
+async def query_performance(client: SBClient, token: str, account_id: str,
+                            guid: str, role_id: str, role_name: str = "") -> bool:
+    """查询战绩"""
+    response = await client.request(MSGID_GET_ROLE_INFO, {
+        "AccountID": account_id,
+        "Guid": guid,
+        "RoleName": role_name,
+        "RoleID": role_id,
+    }, token)
+    return response.get("RES") == 0
+
+
+async def query_history(client: SBClient, token: str, role_id: str,
+                        match_type: int = 1, search_index: int = 1) -> bool:
+    """查询历史战绩"""
+    response = await client.request(MSGID_GET_USER_INFO, {
+        "RoleID": role_id,
+        "MatchType": match_type,
+        "SearchIndex": search_index,
+    }, token)
+    return response.get("RES") == 0
+
+
+# ==================== 帖子 ====================
+async def like_post(client: SBClient, token: str, unique_id: str,
+                    post_id: int, like_type: int = 1) -> bool:
+    """点赞 / 取消点赞（like_type: 1=赞 2=取消）"""
+    response = await client.request(MSGID_LIKE_POST, {
+        "unique_id": unique_id, "posts_id": post_id, "like_type": like_type,
+    }, token)
+    return response.get("RES") == 0
+
+
+async def collect_post(client: SBClient, token: str, unique_id: str,
+                       post_id: int, collect_type: int = 1) -> bool:
+    """收藏 / 取消收藏（collect_type: 1=收藏 2=取消）"""
+    response = await client.request(MSGID_COLLECT_POST, {
+        "unique_id": unique_id, "posts_id": post_id, "collect_type": collect_type,
+    }, token)
+    return response.get("RES") == 0
+
+
+async def comment_post(client: SBClient, token: str, unique_id: str,
+                       post_id: int, content: str) -> bool:
+    """评论帖子"""
+    response = await client.request(MSGID_COMMENT_POST, {
+        "unique_id": unique_id,
+        "posts_id": post_id,
+        "content": content,
+        "imgs": "",
+        "links": "{}",
+        "ats": "{}",
+        "extras": "{}",
+    }, token)
+    return response.get("RES") == 0
+
+
+async def upload_image(client: SBClient, token: str, unique_id: str,
+                       img_b64: str, img_type: str = "png",
+                       img_key: str = "image|1") -> Optional[str]:
+    """上传图片，返回服务器文件名（用于发帖 imgs.url）"""
+    response = await client.request(MSGID_UPLOAD_IMAGE, {
+        "unique_id": unique_id,
+        "img_key": img_key,
+        "img_type": img_type,
+        "img_bas64": img_b64,
+    }, token)
+
+    if response.get("RES") != 0:
+        return None
+    msg = _parse_msg(response.get("MSG"))
+    if isinstance(msg, dict):
+        name = msg.get(img_key)
+        if name:
+            return str(name)
+    return None
+
+
+async def create_post(client: SBClient, token: str, unique_id: str, title: str,
+                      brief: str, content: str, imgs: str = "",
+                      tabs_id: int = 401, from_post: int = 0) -> Optional[int]:
+    """发帖（from_post>0 时为转发），返回帖子ID"""
+    response = await client.request(MSGID_PUBLISH_POST, {
+        "unique_id": unique_id,
+        "title": title,
+        "tabs_id": tabs_id,
+        "brief": brief,
+        "content": content,
+        "imgs": imgs,
+        "links": "{}",
+        "topics": "",
+        "is_open": True,
+        "ats": "{}",
+        "from_post": from_post,
+        "is_vote": False,
+        "extras": "{}",
+    }, token)
+
+    if response.get("RES") != 0:
+        return None
+    msg = _parse_msg(response.get("MSG"))
+    if not isinstance(msg, dict):
+        return None
+    post_id = msg.get("Posts_Id")
+    return int(post_id) if post_id is not None else None
+
+
+async def delete_post(client: SBClient, token: str, post_id: int,
+                      delete_type: int = 1) -> bool:
+    """删除帖子（发出即走，不等待响应）"""
+    await client.send_no_wait(MSGID_DELETE_POST, {"type": delete_type, "value": post_id}, token)
+    return True
+
+
+async def view_post(client: SBClient, token: str, unique_id: str, post_id: int) -> bool:
+    """浏览帖子"""
+    response = await client.request(MSGID_VIEW_POST, {
+        "unique_id": unique_id, "post_id": post_id,
+    }, token)
+    return response.get("RES") == 0
+
+
+async def get_post_list(client: SBClient, token: str, unique_id: str,
+                        pages: int = 1, tabs_id: int = 401,
+                        post_type: int = 1) -> list[dict]:
+    """社区帖子列表
+
+    实测：响应顶层为数组，作者是帖子自身的 unique_id 字段（旧版 userInfo.uid 已失效）
+
+    Returns:
+        [{"postid": int, "uid": str}]
+    """
+    response = await client.request(MSGID_GET_POST_LIST, {
+        "unique_id": unique_id,
+        "tabs_id": tabs_id,
+        "pages": pages,
+        "type": post_type,
+    }, token)
+
+    posts = []
+    for item in _extract_items(response):
+        if item.get("id"):
+            posts.append({
+                "postid": int(item["id"]),
+                "uid": str(item.get("unique_id") or ""),
+            })
+    return posts
+
+
+async def get_my_posts(client: SBClient, token: str, unique_id: str,
+                       pages: int = 1) -> list[dict]:
+    """我的发布列表（用于清理残留任务帖）
+
+    Returns:
+        [{"postid": int, "title": str, "brief": str}]
+    """
+    response = await client.request(MSGID_GET_FANS_LIST, {
+        "unique_id": unique_id,
+        "other_unique_id": unique_id,
+        "pages": pages,
+    }, token)
+
+    posts = []
+    for item in _extract_items(response):
+        if item.get("id"):
+            posts.append({
+                "postid": int(item["id"]),
+                "title": item.get("title") or "",
+                "brief": item.get("brief") or "",
+            })
+    return posts
+
+
+# ==================== 社交 ====================
+async def follow_user(client: SBClient, token: str, unique_id: str,
+                      follow_id: str, follow_type: int = 1) -> bool:
+    """关注 / 取消关注（follow_type: 1=关注 2=取消）"""
+    response = await client.request(MSGID_FOLLOW, {
+        "unique_id": unique_id,
+        "follow_id": follow_id,
+        "follow_type": follow_type,
+    }, token)
+    return response.get("RES") == 0
+
+
+# ==================== 任务 ====================
 async def get_task_list(client: SBClient, token: str, unique_id: str) -> Optional[dict]:
     """获取今日任务（服务器每日随机下发）"""
     response = await client.request(MSGID_GET_TASK_LIST, {"unique_id": unique_id}, token)
@@ -215,21 +490,26 @@ async def claim_rewards(client: SBClient, token: str, unique_id: str, task_ids) 
     task_id_list = _merge_task_ids(task_ids)
     if not task_id_list:
         return False
-    response = await client.request(
-        MSGID_CLAIM_REWARD,
-        {"unique_id": unique_id, "task_id_list": task_id_list},
-        token,
-    )
+    response = await client.request(MSGID_CLAIM_REWARD, {
+        "unique_id": unique_id, "task_id_list": task_id_list,
+    }, token)
     return response.get("RES") == 0
 
 
-def pick_claimable_tasks(task_data: dict) -> list[str]:
-    """筛选可领取的任务ID：进度达标且尚未领取
+async def buy_item(client: SBClient, token: str, unique_id: str,
+                   shop_item_id: int = 26, address_id: int = 0) -> bool:
+    """购买道具（任务固定商品 26 / 地址 0）"""
+    response = await client.request(MSGID_BUY_ITEM, {
+        "unique_id": unique_id,
+        "shop_item_id": shop_item_id,
+        "address_id": address_id,
+    }, token)
+    return response.get("RES") == 0
 
-    任务数据结构（服务器下发）：
-        task_config: [{id, condition_times, title, ...}]
-        task_info:   [{task_id, task_progress, reward_time, ...}]
-    """
+
+# ==================== 任务缺口分析 ====================
+def pick_claimable_tasks(task_data: dict) -> list[str]:
+    """筛选可领取的任务ID：进度达标且尚未领取"""
     if not isinstance(task_data, dict):
         return []
 
@@ -251,17 +531,75 @@ def pick_claimable_tasks(task_data: dict) -> list[str]:
         progress = info.get("task_progress", 0) or 0
         reward_time = info.get("reward_time", 0) or 0
 
-        if reward_time > 0:      # 已领取
+        if reward_time > 0:
             continue
-        if progress >= need:     # 进度达标
+        if progress >= need:
             claimable.append(task_id)
 
     return claimable
 
 
+def calc_task_gaps(task_data: dict) -> dict:
+    """解析任务列表，计算各类型任务的缺口（仅 group==0 的每日任务）
+
+    任务类型（实测）：
+        1 签到 / 2 发帖 / 3 点赞 / 4 关注 / 5 购买 / 6 查询战绩 /
+        10 浏览 / 13 收藏 / 14 分享帖子 / 15 分享战绩 / 16 共鸣引擎 / 17 图文帖
+    """
+    gaps = {
+        "sign": 0, "publish": 0, "post_image": 0, "like": 0, "follow": 0,
+        "buy": 0, "stats": 0, "view": 0, "resonance": 0,
+        "collect": 0, "share_post": 0, "share_record": 0,
+    }
+    if not isinstance(task_data, dict):
+        return gaps
+
+    info_map = {
+        str(t.get("task_id")): t
+        for t in (task_data.get("task_info") or [])
+        if isinstance(t, dict)
+    }
+    unsupported: set[tuple] = set()
+
+    for task in task_data.get("task_config") or []:
+        if not isinstance(task, dict) or task.get("group") != 0:
+            continue
+        task_id = str(task.get("id"))
+        task_type = task.get("task_type")
+        times = task.get("condition_times") or 0
+        info = info_map.get(task_id) or {}
+        progress = info.get("task_progress", 0) or 0
+        reward_time = info.get("reward_time", 0) or 0
+
+        if reward_time > 0:
+            continue
+        gap = max(0, times - progress)
+        if gap <= 0:
+            continue
+
+        key = {
+            1: "sign", 2: "publish", 17: "post_image", 3: "like", 4: "follow",
+            5: "buy", 6: "stats", 10: "view", 13: "collect",
+            14: "share_post", 15: "share_record", 16: "resonance",
+        }.get(task_type)
+
+        if key is None:
+            unsupported.add((task_type, task.get("title") or ""))
+        elif key == "sign":
+            gaps[key] = max(gaps[key], gap)
+        else:
+            gaps[key] += gap
+
+    if unsupported:
+        desc = ", ".join(f"{title}(type={ty})" for ty, title in sorted(unsupported))
+        logger.warning(f"[SB] 检测到暂不支持自动完成的任务类型: {desc}")
+
+    return gaps
+
+
 @dataclass
 class SignResult:
-    """单账号签到结果"""
+    """单账号签到结果（快速签到用）"""
     role_name: str
     ok: bool = False
     unique_id: str = ""
@@ -281,28 +619,11 @@ class SignResult:
         return "⚠️"
 
 
-async def sign_account(
-    client: SBClient,
-    token: str,
-    monthly_reward_ids: Optional[list] = None,
-    known_role_name: str = "",
-) -> SignResult:
-    """执行单个账号的完整签到流程
-
-    流程：验证 token → 签到 → 领取已达成的任务奖励 → 领取月度累计签到奖励
-
-    Args:
-        client: API 客户端
-        token: 账号 token
-        monthly_reward_ids: 月度累计签到奖励ID列表（未达天数会失败，忽略即可）
-        known_role_name: 已保存的角色名（验证失败时用于展示）
-
-    Returns:
-        SignResult
-    """
+async def sign_account(client: SBClient, token: str, monthly_reward_ids: Optional[list] = None,
+                       known_role_name: str = "") -> SignResult:
+    """快速签到：验证 → 签到 → 领取已达成的任务奖励 → 领取月度签到奖励"""
     result = SignResult(role_name=known_role_name or "未知角色")
 
-    # 1. 验证 token（顺带刷新角色名）
     try:
         profile = await fetch_profile(client, token)
     except TokenInvalidError as e:
@@ -316,26 +637,19 @@ async def sign_account(
     result.unique_id = profile["unique_id"]
     result.role_name = profile["role_name"]
 
-    # 2. 签到
     try:
         signed = await sign_in(client, token, result.unique_id)
-    except NetworkError as e:
+    except (NetworkError, SBError) as e:
         result.message = f"签到请求失败：{e}"
-        return result
-    except SBError as e:
-        result.message = f"签到失败：{e}"
         return result
 
     result.ok = signed
     if not signed:
-        # 服务器未接受：最常见原因是今日已签到
         result.already_signed = True
         result.message = "今日已签到"
 
-    # 给服务器一点时间同步任务进度
     await asyncio.sleep(1.5)
 
-    # 3. 领取已达成的任务奖励（签到任务本身即可领取）
     try:
         task_data = await get_task_list(client, token, result.unique_id)
         if task_data:
@@ -345,12 +659,11 @@ async def sign_account(
     except (NetworkError, SBError) as e:
         logger.warning(f"[SB] 领取每日任务奖励失败: {e}")
 
-    # 4. 月度累计签到奖励（未达天数时接口会失败，忽略）
     if monthly_reward_ids:
         try:
             await claim_rewards(client, token, result.unique_id, monthly_reward_ids)
         except (NetworkError, SBError) as e:
-            logger.debug(f"[SB] 领取月度签到奖励失败（多人未达天数属正常）: {e}")
+            logger.debug(f"[SB] 领取月度签到奖励失败（未达天数属正常）: {e}")
 
     if result.ok:
         result.message = "签到成功"

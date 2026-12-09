@@ -1,13 +1,13 @@
-"""300英雄宅基地签到 - AstrBot 插件
+"""300英雄宅基地 - AstrBot 插件（完整功能）
 
-每日自动签到（支持多账号）。移植自 sb-universe 脚本项目，仅保留签到链路：
-验证 Token → 签到 → 领取已达成的任务奖励 → 领取月度累计签到奖励。
+每日自动任务，完整移植自 sb-universe 脚本项目：
+签到 → 查询战绩 → 共鸣引擎 → 清理残留任务帖 → 发帖（含图文帖）→
+浏览/点赞/收藏/评论/删除 → 购买道具 → 任务缺口闭环补足（含关注任务）→ 领取全部奖励。
 
 安全设计：
-- Token 是账号登录凭据，**只允许私聊添加/查看/删除**，避免在群聊中泄露
-- 账号按添加者（sender_id）隔离：只能看到和操作自己添加的账号
-- 列表中的 Token 一律脱敏显示
-- 账号数据存放在 AstrBot 插件 KV 存储中，不写入插件目录
+- Token 是账号登录凭据，只允许私聊添加/查看/删除
+- 账号按添加者（sender_id）隔离，列表中的 Token 脱敏
+- 账号数据存放在 AstrBot 插件 KV 存储，不写入插件目录
 
 推送：使用 AstrBot 自带的会话推送能力，无需额外的 OneBot 配置。
 """
@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import os
 import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -52,7 +54,6 @@ sys.modules["sb_api"] = sb_api
 from sb_api import (           # noqa: E402  （必须在 sb_api 加载之后）
     SBClient,
     SBError,
-    SignResult,
     NetworkError,
     TokenInvalidError,
     fetch_profile,
@@ -62,26 +63,36 @@ from sb_api import (           # noqa: E402  （必须在 sb_api 加载之后）
 PLUGIN_NAME = "astrbot_plugin_sb_universe"
 STORAGE_KEY = "accounts"
 
-HELP_TEXT = """【300英雄宅基地签到】
+# 发帖相关常量
+TASK_POST_TITLE_PREFIX = "这是一个任务帖子"
+TASK_POST_TABS_ID = 401
+
+HELP_TEXT = """【300英雄宅基地】自动日常任务
 
 📌 指令（Token 相关操作仅限私聊）
+• /sb任务          执行完整日常任务
+• /sb签到          只做签到 + 领奖（快速）
 • /sb添加 <token>  添加账号
 • /sb列表          查看我添加的账号
 • /sb删除 <序号>   删除账号
-• /sb签到          立即签到我的账号
 • /sb帮助          查看本帮助
 
-⏰ 自动签到：每天定时执行，结果自动推送到添加账号的私聊
-⚙️ 时间与开关可在 AstrBot WebUI 的插件配置中修改
+📋 自动任务包含
+签到、查询战绩、共鸣引擎、发帖（含图文帖）、浏览、点赞、收藏、评论、
+关注（关注后自动取关）、购买道具、分享帖子/战绩、任务缺口闭环补足、领取全部奖励
+
+⏰ 每天定时自动执行完整任务，结果推送到添加账号的私聊
+⚙️ 执行时间与开关可在 AstrBot WebUI 的插件配置中修改
 
 🔑 获取 Token：
 1. 浏览器打开 https://300universe.tygms.com 并完成登录
-2. 按 F12 → Network（网络）→ 任意一条请求 → Request Headers 或请求体中的 token
-3. 复制 32 位字符串，私聊发送 /sb添加 <token>
+2. 按 F12 → Network（网络）→ 任意请求 → 找到 32 位 token
+3. 私聊发送 /sb添加 <token>
 
 ⚠️ Token 等同于账号登录凭据，请勿发到群聊或提供给他人。"""
 
 
+# ==================== 工具 ====================
 def _mask_token(token: str) -> str:
     """Token 脱敏展示，仅保留首尾各 4 位"""
     token = str(token or "")
@@ -102,15 +113,598 @@ def _parse_clock(value: str, default: tuple[int, int] = (8, 0)) -> tuple[int, in
     return default
 
 
-@register(PLUGIN_NAME, "Kiriya", "300英雄宅基地每日签到（多账号，Token 仅限私聊添加）", "v1.0.0")
+def _now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ==================== 单账号任务执行器 ====================
+@dataclass
+class TaskReport:
+    """单账号任务执行报告"""
+    role_name: str
+    steps: list[tuple[str, bool, str]] = field(default_factory=list)
+    token_invalid: bool = False
+    error: str = ""
+
+    def add(self, name: str, ok: bool, detail: str = "") -> None:
+        self.steps.append((name, ok, detail))
+
+    @property
+    def failed(self) -> int:
+        return sum(1 for _, ok, _ in self.steps if not ok)
+
+
+class TaskRunner:
+    """单个账号的完整日常任务执行器（移植自 sb-universe 的 TaskRunner，改为异步）"""
+
+    def __init__(self, client: SBClient, token: str, profile: dict, config,
+                 log, delay: float = 1.0, max_retries: int = 3,
+                 retry_delay: float = 5.0, max_extra_posts: int = 5,
+                 follow_max_pages: int = 5):
+        self.client = client
+        self.token = token
+        self.unique_id = profile["unique_id"]
+        self.role_name = profile["role_name"]
+        self.account_id = profile["account_id"]
+        self.guid = profile["guid"]
+        self.role_id = profile["role_id"]
+
+        self.config = config
+        self.log = log
+        self.delay = max(0.2, float(delay))
+        self.max_retries = max(1, int(max_retries))
+        self.retry_delay = max(0.0, float(retry_delay))
+        self.max_extra_posts = max(0, int(max_extra_posts))
+        self.follow_max_pages = max(1, int(follow_max_pages))
+
+        self.report = TaskReport(role_name=self.role_name)
+
+    # ------------------------------------------------------------------
+    # 通用
+    # ------------------------------------------------------------------
+    async def _pause(self) -> None:
+        await asyncio.sleep(self.delay)
+
+    def _log_step(self, name: str, ok: bool, detail: str = "") -> None:
+        self.report.add(name, ok, detail)
+        icon = "✅" if ok else "⚠️"
+        self.log.info(f"[SB] {icon} {name}{('：' + detail) if detail else ''}")
+
+    # ------------------------------------------------------------------
+    # 主流程
+    # ------------------------------------------------------------------
+    async def run(self) -> TaskReport:
+        """执行完整日常任务（异常在内部消化，不影响其他步骤）"""
+        self.log.info(f"[SB] 开始执行日常任务：{self.role_name}")
+
+        # 1. 查询战绩
+        await self._task_query_stats()
+
+        # 2. 签到
+        await self._task_sign_in()
+
+        # 3. 游玩共鸣引擎
+        await self._task_play_resonance_game()
+
+        # 4. 清理残留任务帖
+        await self._task_cleanup_stale_posts()
+
+        # 5. 发帖（今日有图文帖任务则带图）
+        need_image = await self._task_need_image_post()
+        post_id = await self._task_create_post(with_image=need_image)
+
+        # 6. 帖子相关操作（浏览 → 点赞 → 收藏 → 评论 → 删除）
+        if post_id:
+            viewed = await self._task_view_post_with_retry(post_id)
+            if viewed:
+                await self._task_like(post_id)
+                await self._task_collect(post_id)
+                await self._task_comment(post_id)
+            else:
+                self._log_step("浏览帖子", False, "重试后仍失败，跳过点赞/收藏/评论")
+            await self._task_delete_post(post_id)
+        else:
+            self._log_step("发帖", False, "重试后仍未成功，跳过帖子相关操作")
+
+        # 7. 购买道具
+        await self._task_buy_item()
+
+        # 8. 任务缺口闭环补足
+        await self._task_fulfill_daily_tasks()
+
+        # 9. 领取全部奖励
+        await self._task_claim_monthly_rewards()
+        await self._task_claim_resonance_reward()
+        await self._task_claim_rewards()
+
+        # 10. 兜底清理本次运行残留的任务帖
+        await self._task_cleanup_stale_posts()
+
+        self.log.info(
+            f"[SB] 日常任务完成：{self.role_name}，"
+            f"步骤 {len(self.report.steps)} 项，异常 {self.report.failed} 项"
+        )
+        return self.report
+
+    # ------------------------------------------------------------------
+    # 基础任务
+    # ------------------------------------------------------------------
+    async def _task_query_stats(self) -> None:
+        """查询战绩（两个接口）"""
+        try:
+            ok1 = await sb_api.query_performance(
+                self.client, self.token, self.account_id, self.guid, self.role_id,
+            )
+            await self._pause()
+            ok2 = await sb_api.query_history(self.client, self.token, self.role_id)
+            await self._pause()
+            self._log_step("查询战绩", ok1 or ok2)
+        except (NetworkError, SBError) as e:
+            self._log_step("查询战绩", False, str(e))
+
+    async def _task_sign_in(self) -> None:
+        try:
+            ok = await sb_api.sign_in(self.client, self.token, self.unique_id)
+            await self._pause()
+            self._log_step("签到", ok, "" if ok else "服务器未接受（可能今日已签到）")
+        except (NetworkError, SBError) as e:
+            self._log_step("签到", False, str(e))
+
+    async def _task_play_resonance_game(self) -> None:
+        try:
+            ok = await sb_api.play_resonance_game(self.client, self.token)
+            await self._pause()
+            self._log_step("共鸣引擎", ok)
+        except (NetworkError, SBError) as e:
+            self._log_step("共鸣引擎", False, str(e))
+
+    async def _task_buy_item(self) -> None:
+        try:
+            ok = await sb_api.buy_item(self.client, self.token, self.unique_id)
+            await self._pause()
+            self._log_step("购买道具", ok)
+        except (NetworkError, SBError) as e:
+            self._log_step("购买道具", False, str(e))
+
+    # ------------------------------------------------------------------
+    # 帖子相关
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _is_task_post(post: dict) -> bool:
+        """判断是否为脚本生成的任务帖（标题+简介双重校验，避免误删用户帖子）"""
+        title = post.get("title") or ""
+        brief = post.get("brief") or ""
+        return title.startswith(TASK_POST_TITLE_PREFIX) and brief == TASK_POST_TITLE_PREFIX
+
+    async def _find_just_created_post(self) -> Optional[int]:
+        """发帖超时后确认帖子是否已实际发布（避免重复发帖）"""
+        try:
+            posts = await sb_api.get_my_posts(self.client, self.token, self.unique_id)
+        except (NetworkError, SBError):
+            return None
+        for post in posts:
+            if self._is_task_post(post):
+                return post["postid"]
+        return None
+
+    async def _task_cleanup_stale_posts(self) -> None:
+        """清理历史残留任务帖（只删任务帖）"""
+        try:
+            posts = await sb_api.get_my_posts(self.client, self.token, self.unique_id)
+        except (NetworkError, SBError) as e:
+            self._log_step("清理残留帖", False, str(e))
+            return
+
+        removed = 0
+        for post in posts:
+            if not self._is_task_post(post):
+                continue
+            await sb_api.delete_post(self.client, self.token, post["postid"])
+            removed += 1
+            await self._pause()
+
+        if removed:
+            self._log_step("清理残留帖", True, f"删除 {removed} 个")
+
+    async def _task_create_post(self, with_image: bool = False) -> Optional[int]:
+        """发帖（失败自动确认重试；带图时先上传内置图片）"""
+        title = f"{TASK_POST_TITLE_PREFIX} - {_now_str()}"
+        brief = TASK_POST_TITLE_PREFIX
+        content = TASK_POST_TITLE_PREFIX
+        imgs = ""
+
+        if with_image:
+            img_name = None
+            try:
+                img_name = await sb_api.upload_image(
+                    self.client, self.token, self.unique_id,
+                    sb_api.TASK_POST_IMAGE_B64, sb_api.TASK_POST_IMAGE_TYPE,
+                )
+            except (NetworkError, SBError) as e:
+                self.log.warning(f"[SB] 上传图片异常: {e}")
+
+            if img_name:
+                content = f"[image|1] {TASK_POST_TITLE_PREFIX}"
+                imgs = json.dumps({"image|1": {"url": img_name, "extra": ""}},
+                                  ensure_ascii=False)
+            else:
+                self.log.warning("[SB] 图片上传失败，降级为普通帖（图文帖任务将无法计数）")
+
+        for attempt in range(1, self.max_retries + 1):
+            post_id = None
+            try:
+                post_id = await sb_api.create_post(
+                    self.client, self.token, self.unique_id,
+                    title, brief, content, imgs, TASK_POST_TABS_ID,
+                )
+            except (NetworkError, SBError) as e:
+                self.log.warning(f"[SB] 发帖异常: {e}")
+
+            if post_id:
+                await self._pause()
+                self._log_step("发帖", True, f"{'带图' if imgs else '普通'}（ID {post_id}）")
+                return post_id
+
+            # 请求可能超时但帖子已发布：先确认再决定是否重发
+            confirmed = await self._find_just_created_post()
+            if confirmed:
+                await self._pause()
+                self._log_step("发帖", True, f"已发布并复用（ID {confirmed}）")
+                return confirmed
+
+            if attempt < self.max_retries:
+                self.log.warning(
+                    f"[SB] 发帖失败，{self.retry_delay}s 后重试 ({attempt}/{self.max_retries})"
+                )
+                await asyncio.sleep(self.retry_delay)
+
+        return None
+
+    async def _task_view_post_with_retry(self, post_id: int) -> bool:
+        """浏览帖子（带重试，成功后才继续点赞等操作）"""
+        for attempt in range(1, self.max_retries + 1):
+            try:
+                if await sb_api.view_post(self.client, self.token, self.unique_id, post_id):
+                    self._log_step("浏览帖子", True)
+                    await self._pause()
+                    return True
+            except (NetworkError, SBError) as e:
+                self.log.warning(f"[SB] 浏览帖子异常: {e}")
+
+            if attempt < self.max_retries:
+                await asyncio.sleep(self.retry_delay)
+
+        return False
+
+    async def _task_like(self, post_id: int) -> None:
+        try:
+            ok = await sb_api.like_post(self.client, self.token, self.unique_id, post_id, 1)
+            await self._pause()
+            self._log_step("点赞", ok)
+        except (NetworkError, SBError) as e:
+            self._log_step("点赞", False, str(e))
+
+    async def _task_collect(self, post_id: int) -> None:
+        try:
+            ok = await sb_api.collect_post(self.client, self.token, self.unique_id, post_id, 1)
+            await self._pause()
+            self._log_step("收藏", ok)
+        except (NetworkError, SBError) as e:
+            self._log_step("收藏", False, str(e))
+
+    async def _task_comment(self, post_id: int) -> None:
+        try:
+            ok = await sb_api.comment_post(
+                self.client, self.token, self.unique_id, post_id, f"水 - {_now_str()}"
+            )
+            await self._pause()
+            self._log_step("评论", ok)
+        except (NetworkError, SBError) as e:
+            self._log_step("评论", False, str(e))
+
+    async def _task_delete_post(self, post_id: int) -> None:
+        """删除帖子（发出即走）"""
+        await sb_api.delete_post(self.client, self.token, post_id)
+        await self._pause()
+
+    async def _task_share_post(self) -> bool:
+        """分享帖子：发源帖 → 转发 → 删除两个帖"""
+        source_id = await self._task_create_post(with_image=False)
+        if not source_id:
+            return False
+
+        share_id = None
+        try:
+            share_id = await sb_api.create_post(
+                self.client, self.token, self.unique_id,
+                f"{TASK_POST_TITLE_PREFIX} - 分享", TASK_POST_TITLE_PREFIX,
+                TASK_POST_TITLE_PREFIX, "", TASK_POST_TABS_ID, from_post=source_id,
+            )
+        except (NetworkError, SBError) as e:
+            self.log.warning(f"[SB] 转发帖子异常: {e}")
+
+        await self._pause()
+        if share_id:
+            await sb_api.delete_post(self.client, self.token, share_id)
+            await self._pause()
+        await sb_api.delete_post(self.client, self.token, source_id)
+        await self._pause()
+        return bool(share_id)
+
+    # ------------------------------------------------------------------
+    # 任务缺口分析
+    # ------------------------------------------------------------------
+    async def _get_task_data(self) -> Optional[dict]:
+        try:
+            return await sb_api.get_task_list(self.client, self.token, self.unique_id)
+        except (NetworkError, SBError) as e:
+            self.log.warning(f"[SB] 获取任务列表失败: {e}")
+            return None
+
+    async def _task_need_image_post(self) -> bool:
+        """今日是否有待完成的图文帖任务（决定主流程发帖是否带图）"""
+        task_data = await self._get_task_data()
+        if not task_data:
+            return False
+        return sb_api.calc_task_gaps(task_data).get("post_image", 0) > 0
+
+    async def _fetch_follow_gap(self) -> Optional[int]:
+        task_data = await self._get_task_data()
+        if not task_data:
+            return None
+        return sb_api.calc_task_gaps(task_data).get("follow", 0)
+
+    async def _task_fulfill_follow(self, gap: int) -> None:
+        """关注任务补足：从社区帖子列表动态找作者（每次不同的人），
+        关注后复查进度确认计数，随即取关，直到补齐或候选耗尽。"""
+        if gap <= 0:
+            return
+
+        tried: set[str] = set()
+        made = 0
+        orig_gap = gap
+
+        for page in range(1, self.follow_max_pages + 1):
+            if made >= orig_gap:
+                break
+            try:
+                posts = await sb_api.get_post_list(
+                    self.client, self.token, self.unique_id, pages=page
+                )
+            except (NetworkError, SBError) as e:
+                self.log.warning(f"[SB] 获取社区帖子失败: {e}")
+                break
+            if not posts:
+                break
+
+            for post in posts:
+                if made >= orig_gap:
+                    break
+                uid = post.get("uid") or ""
+                if not uid or uid == self.unique_id or uid in tried:
+                    continue
+                tried.add(uid)
+
+                try:
+                    if not await sb_api.follow_user(
+                        self.client, self.token, self.unique_id, uid, 1
+                    ):
+                        continue      # 已关注过/当日已计，换下一位
+                except (NetworkError, SBError):
+                    continue
+                await self._pause()
+
+                # 关注后复查任务进度，确认是否被计数
+                new_gap = await self._fetch_follow_gap()
+
+                # 无论是否计数都立即取关，保持账号不残留关注
+                try:
+                    await sb_api.follow_user(
+                        self.client, self.token, self.unique_id, uid, 2
+                    )
+                except (NetworkError, SBError):
+                    pass
+                await self._pause()
+
+                if new_gap is not None and new_gap < gap:
+                    gap = new_gap
+                    made += 1
+
+        if made:
+            self._log_step("关注补足", True, f"成功 {made} 次")
+        else:
+            self._log_step("关注补足", False, "候选作者均不可用或已关注过")
+
+    async def _task_fulfill_daily_tasks(self) -> None:
+        """任务闭环：检查 → 补足 → 复查，最多 3 轮；缺口无进展则停止补足该类型"""
+        max_rounds = 3
+        stubborn: set[str] = set()
+        prev_gaps: Optional[dict] = None
+        summary: list[str] = []
+
+        for round_idx in range(1, max_rounds + 1):
+            task_data = await self._get_task_data()
+            if not task_data:
+                self._log_step("任务补足", False, "获取任务列表失败")
+                return
+
+            gaps = sb_api.calc_task_gaps(task_data)
+
+            # 无进展检测
+            if prev_gaps is not None:
+                for key in list(gaps):
+                    if gaps[key] > 0 and gaps[key] >= prev_gaps.get(key, 0):
+                        stubborn.add(key)
+                        self.log.warning(f"[SB] 任务类型[{key}] 补足后缺口未减少，停止补足")
+                for key in stubborn:
+                    gaps[key] = 0
+
+            if sum(gaps.values()) == 0:
+                if stubborn:
+                    self._log_step(
+                        "任务补足", False,
+                        f"无法自动完成: {', '.join(sorted(stubborn))}"
+                    )
+                else:
+                    self._log_step("任务补足", True, "全部可自动化任务已完成")
+                return
+
+            self.log.info(f"[SB] 第{round_idx}轮任务缺口: {gaps}")
+            await self._execute_fulfillment(gaps, task_data)
+            prev_gaps = gaps
+
+            if round_idx == max_rounds:
+                remaining = [k for k, v in (prev_gaps or {}).items() if v > 0]
+                summary = sorted(set(remaining) | stubborn)
+
+        self._log_step("任务补足", False, f"仍有未完成: {', '.join(summary)}")
+
+    async def _execute_fulfillment(self, gaps: dict, task_data: dict) -> None:
+        """按缺口执行补足动作"""
+        # 1. 签到补足（daily_sign>0 表示今日已签到）
+        if gaps["sign"] > 0:
+            if (task_data.get("daily_sign") or 0) > 0:
+                self.log.info("[SB] 今日已签到，跳过签到补足")
+            else:
+                for _ in range(gaps["sign"]):
+                    try:
+                        await sb_api.sign_in(self.client, self.token, self.unique_id)
+                    except (NetworkError, SBError):
+                        break
+                    await self._pause()
+
+        # 2. 共鸣引擎
+        for _ in range(gaps["resonance"]):
+            try:
+                await sb_api.play_resonance_game(self.client, self.token)
+            except (NetworkError, SBError):
+                break
+            await self._pause()
+
+        # 3. 查询战绩
+        for _ in range(gaps["stats"]):
+            try:
+                await sb_api.query_performance(
+                    self.client, self.token, self.account_id, self.guid, self.role_id
+                )
+                await self._pause()
+                await sb_api.query_history(self.client, self.token, self.role_id)
+            except (NetworkError, SBError):
+                break
+            await self._pause()
+
+        # 4. 购买
+        for _ in range(gaps["buy"]):
+            try:
+                await sb_api.buy_item(self.client, self.token, self.unique_id)
+            except (NetworkError, SBError):
+                break
+            await self._pause()
+
+        # 5. 发帖补足（每帖同时贡献 发帖/图文帖/浏览/点赞/收藏）
+        need_posts = max(
+            gaps["publish"], gaps["post_image"], gaps["view"], gaps["like"], gaps["collect"]
+        )
+        post_count = min(need_posts, self.max_extra_posts)
+        for _ in range(post_count):
+            with_image = gaps["post_image"] > 0
+            post_id = await self._task_create_post(with_image=with_image)
+            if not post_id:
+                break
+            if await self._task_view_post_with_retry(post_id):
+                await self._task_like(post_id)
+                await self._task_collect(post_id)
+                await self._task_comment(post_id)
+            await self._task_delete_post(post_id)
+
+            gaps["publish"] = max(0, gaps["publish"] - 1)
+            if with_image:
+                gaps["post_image"] = max(0, gaps["post_image"] - 1)
+            gaps["view"] = max(0, gaps["view"] - 1)
+            gaps["like"] = max(0, gaps["like"] - 1)
+            gaps["collect"] = max(0, gaps["collect"] - 1)
+
+        remaining = max(gaps["view"], gaps["like"], gaps["collect"], gaps["post_image"])
+        if remaining > 0:
+            self.log.warning(f"[SB] 新帖不足以覆盖浏览/点赞/收藏，仍有 {remaining} 次未补足")
+
+        # 6. 分享帖子
+        for _ in range(gaps["share_post"]):
+            if not await self._task_share_post():
+                break
+
+        # 7. 分享战绩（TASK_ACTION 上报）
+        for _ in range(gaps["share_record"]):
+            try:
+                await sb_api.share_action(
+                    self.client, self.token, sb_api.SHARE_ACTION_RECORD
+                )
+            except (NetworkError, SBError):
+                break
+            await self._pause()
+
+        # 8. 关注
+        if gaps["follow"] > 0:
+            await self._task_fulfill_follow(gaps["follow"])
+
+    # ------------------------------------------------------------------
+    # 领奖
+    # ------------------------------------------------------------------
+    async def _task_claim_monthly_rewards(self) -> None:
+        """领取月度累计签到奖励（未达天数会失败，属正常）"""
+        ids = self.config.get("monthly_reward_ids", [2001, 2002, 2003, 2004]) or []
+        if not ids:
+            return
+        try:
+            await sb_api.claim_rewards(self.client, self.token, self.unique_id, ids)
+            await self._pause()
+        except (NetworkError, SBError) as e:
+            self.log.debug(f"[SB] 月度签到奖励领取失败（未达天数属正常）: {e}")
+
+    async def _task_claim_resonance_reward(self) -> None:
+        """领取共鸣引擎奖励（固定任务ID）"""
+        reward_id = str(self.config.get("resonance_reward_id", "3003") or "").strip()
+        if not reward_id:
+            return
+        try:
+            await sb_api.claim_rewards(self.client, self.token, self.unique_id, [reward_id])
+            await self._pause()
+        except (NetworkError, SBError) as e:
+            self.log.debug(f"[SB] 共鸣引擎奖励领取失败: {e}")
+
+    async def _task_claim_rewards(self) -> None:
+        """领取已完成的每日任务奖励"""
+        task_data = await self._get_task_data()
+        if not task_data:
+            self._log_step("领取任务奖励", False, "获取任务列表失败")
+            return
+
+        claimable = sb_api.pick_claimable_tasks(task_data)
+        if not claimable:
+            self._log_step("领取任务奖励", True, "暂无可领取任务")
+            return
+
+        try:
+            ok = await sb_api.claim_rewards(
+                self.client, self.token, self.unique_id, claimable
+            )
+            await self._pause()
+            self._log_step("领取任务奖励", ok, f"{len(claimable)} 项")
+        except (NetworkError, SBError) as e:
+            self._log_step("领取任务奖励", False, str(e))
+
+
+# ==================== 插件 ====================
+@register(PLUGIN_NAME, "Kiriya", "300英雄宅基地每日自动任务（多账号，Token 仅限私聊添加）", "v1.1.0")
 class SBUniversePlugin(Star):
-    """300英雄宅基地签到插件"""
+    """300英雄宅基地自动任务插件"""
 
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
         self.config = config
         self._auto_task: Optional[asyncio.Task] = None
         self._store_lock = asyncio.Lock()
+        self._run_lock = asyncio.Lock()     # 防止手动/定时任务并发执行
         # 让 API 层日志走插件的独立 logger
         sb_api.logger = self.logger
 
@@ -118,16 +712,14 @@ class SBUniversePlugin(Star):
     # 生命周期
     # ------------------------------------------------------------------
     async def initialize(self) -> None:
-        """插件加载后启动每日签到定时任务"""
         if self.config.get("auto_sign_enable", True):
             self._auto_task = asyncio.create_task(self._auto_sign_loop())
             hour, minute = _parse_clock(self.config.get("auto_sign_time", "08:00"))
-            self.logger.info(f"[SB] 每日自动签到已启用，时间 {hour:02d}:{minute:02d}")
+            self.logger.info(f"[SB] 每日自动任务已启用，时间 {hour:02d}:{minute:02d}")
         else:
-            self.logger.info("[SB] 每日自动签到已关闭（可在插件配置中开启）")
+            self.logger.info("[SB] 每日自动任务已关闭（可在插件配置中开启）")
 
     async def terminate(self) -> None:
-        """插件卸载/重载时停止定时任务"""
         if self._auto_task and not self._auto_task.done():
             self._auto_task.cancel()
             try:
@@ -148,7 +740,6 @@ class SBUniversePlugin(Star):
         )
 
     async def _load_accounts(self) -> list[dict]:
-        """读取全部账号（异常时返回空列表，不让插件崩溃）"""
         try:
             accounts = await self.get_kv_data(STORAGE_KEY, [])
         except Exception as e:
@@ -166,12 +757,195 @@ class SBUniversePlugin(Star):
 
     @staticmethod
     def _owned(accounts: list[dict], owner: str) -> list[dict]:
-        """筛选某个用户添加的账号"""
         return [a for a in accounts if str(a.get("owner", "")) == str(owner)]
 
     # ------------------------------------------------------------------
-    # 指令：添加账号（仅私聊）
+    # 任务执行
     # ------------------------------------------------------------------
+    async def _run_account_tasks(self, acc: dict, full: bool) -> TaskReport:
+        """执行单个账号的任务（full=True 完整日常，False 仅签到）"""
+        role_name = str(acc.get("role_name") or "未知角色")
+        token = str(acc.get("token") or "")
+        if not token:
+            report = TaskReport(role_name=role_name)
+            report.add("Token", False, "缺失")
+            return report
+
+        client = self._new_client()
+        try:
+            profile = await fetch_profile(client, token)
+        except TokenInvalidError:
+            await client.close()
+            report = TaskReport(role_name=role_name, token_invalid=True)
+            report.add("Token 校验", False, "已失效，请私聊 /sb添加 重新添加")
+            return report
+        except (NetworkError, SBError) as e:
+            await client.close()
+            report = TaskReport(role_name=role_name)
+            report.add("Token 校验", False, f"网络异常：{e}")
+            return report
+
+        try:
+            if not full:
+                monthly = self.config.get("monthly_reward_ids", [2001, 2002, 2003, 2004]) or []
+                result = await sign_account(client, token, monthly, role_name)
+                report = TaskReport(role_name=result.role_name,
+                                    token_invalid=result.token_invalid)
+                detail = result.message
+                if result.claimed:
+                    detail += f"，领取 {result.claimed} 项奖励"
+                report.add("签到", result.ok or result.already_signed, detail)
+                return report
+
+            runner = TaskRunner(
+                client, token, profile, self.config, self.logger,
+                delay=self.config.get("request_delay", 1.0),
+                max_retries=self.config.get("max_retries", 3),
+                retry_delay=self.config.get("retry_delay", 5),
+                max_extra_posts=self.config.get("max_extra_posts", 5),
+                follow_max_pages=self.config.get("follow_candidate_max_pages", 5),
+            )
+            return await runner.run()
+        except Exception as e:      # 单账号异常不影响其他账号
+            self.logger.error(f"[SB] 账号 {role_name} 任务异常: {e}", exc_info=True)
+            report = TaskReport(role_name=role_name, error=str(e))
+            report.add("任务执行", False, f"异常：{e}")
+            return report
+        finally:
+            await client.close()
+
+    async def _run_accounts(self, accounts: list[dict],
+                            full: bool) -> list[tuple[dict, TaskReport]]:
+        """串行执行多个账号，返回 (账号, 报告)"""
+        results: list[tuple[dict, TaskReport]] = []
+        for acc in accounts:
+            results.append((acc, await self._run_account_tasks(acc, full)))
+            await asyncio.sleep(1)
+        return results
+
+    def _apply_reports(self, all_accounts: list[dict],
+                       results: list[tuple[dict, TaskReport]]) -> None:
+        """把执行结果写回账号记录（按 unique_id / token 匹配最新列表中的对象）"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        index: dict[tuple[str, str], dict] = {}
+        for record in all_accounts:
+            if not isinstance(record, dict):
+                continue
+            uid = str(record.get("unique_id") or "")
+            token = str(record.get("token") or "")
+            if uid:
+                index[("uid", uid)] = record
+            if token:
+                index[("token", token)] = record
+
+        for acc, report in results:
+            candidates = [
+                ("uid", str(acc.get("unique_id") or "")),
+                ("token", str(acc.get("token") or "")),
+            ]
+            target = next(
+                (index[key] for key in candidates if key[1] and key in index),
+                None,
+            )
+            if target is None:
+                continue
+            target["role_name"] = report.role_name or target.get("role_name", "")
+            target["last_run_date"] = today
+            if report.token_invalid:
+                target["last_status"] = "invalid"
+            elif report.error or report.failed:
+                target["last_status"] = "partial"
+            else:
+                target["last_status"] = "ok"
+
+    @staticmethod
+    def _format_reports(results: list[tuple[dict, TaskReport]]) -> str:
+        """格式化任务结果为消息文本"""
+        today = datetime.now().strftime("%Y-%m-%d")
+        lines = [f"【300英雄宅基地】{today}", "━━━━━━━━━━━━"]
+
+        for _, report in results:
+            if report.token_invalid:
+                header = f"❌ {report.role_name}"
+            elif report.failed:
+                header = f"⚠️ {report.role_name}"
+            else:
+                header = f"✅ {report.role_name}"
+            lines.append(header)
+            for name, ok, detail in report.steps:
+                suffix = f"：{detail}" if detail else ""
+                lines.append(f"  {'·' if ok else '×'} {name}{suffix}")
+            lines.append("")
+
+        total = len(results)
+        ok_count = sum(1 for _, r in results if not r.token_invalid and not r.failed)
+        lines.append("━━━━━━━━━━━━")
+        lines.append(f"账号 {ok_count}/{total} 全部步骤正常")
+        return "\n".join(lines)
+
+    # ------------------------------------------------------------------
+    # 指令
+    # ------------------------------------------------------------------
+    @filter.command("sb任务", alias={"sbtask", "sb_task"})
+    async def sb_task(self, event: AstrMessageEvent):
+        """执行完整日常任务"""
+        event.stop_event()
+
+        owner = event.get_sender_id()
+        accounts = self._owned(await self._load_accounts(), owner)
+        if not accounts:
+            yield event.plain_result(
+                "你还没有添加账号。\n请私聊发送 /sb添加 <token> 添加，详见 /sb帮助。"
+            )
+            return
+
+        if self._run_lock.locked():
+            yield event.plain_result("⏳ 已有任务正在执行，请等当前批次结束后再试。")
+            return
+
+        async with self._run_lock:
+            yield event.plain_result(
+                f"🔄 开始执行完整日常任务（{len(accounts)} 个账号）\n"
+                f"包含发帖/浏览/点赞/收藏/关注/购买/共鸣/分享/领奖，"
+                f"预计需要几分钟，完成后会发送结果…"
+            )
+            results = await self._run_accounts(accounts, full=True)
+
+            async with self._store_lock:
+                all_accounts = await self._load_accounts()
+                self._apply_reports(all_accounts, results)
+                await self._save_accounts(all_accounts)
+
+            yield event.plain_result(self._format_reports(results))
+
+    @filter.command("sb签到", alias={"sbsign", "sb_sign"})
+    async def sb_sign(self, event: AstrMessageEvent):
+        """快速签到（只签到 + 领奖）"""
+        event.stop_event()
+
+        owner = event.get_sender_id()
+        accounts = self._owned(await self._load_accounts(), owner)
+        if not accounts:
+            yield event.plain_result(
+                "你还没有添加账号。\n请私聊发送 /sb添加 <token> 添加，详见 /sb帮助。"
+            )
+            return
+
+        if self._run_lock.locked():
+            yield event.plain_result("⏳ 已有任务正在执行，请等当前批次结束后再试。")
+            return
+
+        async with self._run_lock:
+            yield event.plain_result(f"⏳ 正在签到 {len(accounts)} 个账号，请稍候…")
+            results = await self._run_accounts(accounts, full=False)
+
+            async with self._store_lock:
+                all_accounts = await self._load_accounts()
+                self._apply_reports(all_accounts, results)
+                await self._save_accounts(all_accounts)
+
+            yield event.plain_result(self._format_reports(results))
+
     @filter.command("sb添加", alias={"sbadd", "sb_add"})
     async def sb_add(self, event: AstrMessageEvent, token: str = ""):
         """添加账号：/sb添加 <token>（仅限私聊）"""
@@ -185,7 +959,7 @@ class SBUniversePlugin(Star):
             )
             return
 
-        token = token.strip().strip('"').strip("'").replace(" ", "")
+        token = token.strip().strip('"').strip("'").replace(" ", "").replace("\n", "")
         if not token:
             yield event.plain_result("用法：/sb添加 <token>\n获取方式见 /sb帮助")
             return
@@ -217,14 +991,11 @@ class SBUniversePlugin(Star):
         unique_id = profile["unique_id"]
         role_name = profile["role_name"]
 
-        # 锁内只做数据读写，yield 一律放到锁外，避免持锁期间等待消息发送
         duplicate: Optional[dict] = None
         saved = False
         total = 0
         async with self._store_lock:
             accounts = await self._load_accounts()
-
-            # 去重：同一 token 或同一角色（账号）只能添加一次
             duplicate = next(
                 (
                     a for a in accounts
@@ -239,8 +1010,8 @@ class SBUniversePlugin(Star):
                     "role_name": role_name,
                     "owner": owner,
                     "umo": event.unified_msg_origin,
-                    "added_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                    "last_sign_date": "",
+                    "added_at": _now_str(),
+                    "last_run_date": "",
                     "last_status": "",
                 })
                 saved = await self._save_accounts(accounts)
@@ -259,12 +1030,9 @@ class SBUniversePlugin(Star):
         yield event.plain_result(
             f"✅ 添加成功！\n角色：{role_name}\n"
             f"你当前共有 {total} 个账号。\n"
-            f"发送 /sb签到 可立即签到。"
+            f"发送 /sb任务 执行完整日常，/sb签到 快速签到。"
         )
 
-    # ------------------------------------------------------------------
-    # 指令：查看账号（仅私聊）
-    # ------------------------------------------------------------------
     @filter.command("sb列表", alias={"sblist", "sb_list"})
     async def sb_list(self, event: AstrMessageEvent):
         """查看我添加的账号（仅限私聊）"""
@@ -282,21 +1050,20 @@ class SBUniversePlugin(Star):
         today = datetime.now().strftime("%Y-%m-%d")
         lines = [f"【我的账号】共 {len(accounts)} 个", ""]
         for index, acc in enumerate(accounts, 1):
-            signed_today = acc.get("last_sign_date") == today
-            if signed_today:
-                status = "今日已签到" if acc.get("last_status") in ("ok", "already") else "今日签到异常"
-            else:
-                status = "今日未签到"
+            status = {
+                "ok": "今日已执行",
+                "partial": "今日部分失败",
+                "invalid": "Token 已失效",
+            }.get(acc.get("last_status"), "今日未执行")
+            if acc.get("last_run_date") != today:
+                status = "今日未执行"
             lines.append(
                 f"{index}. {acc.get('role_name') or '未知角色'}\n"
                 f"   Token：{_mask_token(acc.get('token', ''))}｜{status}"
             )
-        lines.append("\n发送 /sb签到 立即签到，/sb删除 <序号> 删除账号")
+        lines.append("\n/sb任务 执行完整日常，/sb删除 <序号> 删除账号")
         yield event.plain_result("\n".join(lines))
 
-    # ------------------------------------------------------------------
-    # 指令：删除账号（仅私聊）
-    # ------------------------------------------------------------------
     @filter.command("sb删除", alias={"sbdel", "sb_del"})
     async def sb_del(self, event: AstrMessageEvent, target: str = ""):
         """删除账号：/sb删除 <序号>（仅限私聊）"""
@@ -323,12 +1090,10 @@ class SBUniversePlugin(Star):
             if not mine:
                 has_accounts = False
             else:
-                # 优先按序号匹配
                 if target.isdigit():
                     index = int(target)
                     if 1 <= index <= len(mine):
                         removed = mine[index - 1]
-                # 再按角色名精确匹配
                 if removed is None:
                     removed = next(
                         (a for a in mine if str(a.get("role_name", "")) == target),
@@ -366,32 +1131,6 @@ class SBUniversePlugin(Star):
             f"剩余 {remaining} 个账号。"
         )
 
-    # ------------------------------------------------------------------
-    # 指令：立即签到
-    # ------------------------------------------------------------------
-    @filter.command("sb签到", alias={"sbsign", "sb_sign"})
-    async def sb_sign(self, event: AstrMessageEvent):
-        """立即签到我的账号"""
-        event.stop_event()
-
-        owner = event.get_sender_id()
-        accounts = self._owned(await self._load_accounts(), owner)
-        if not accounts:
-            yield event.plain_result(
-                "你还没有添加账号。\n请私聊发送 /sb添加 <token> 添加，详见 /sb帮助。"
-            )
-            return
-
-        yield event.plain_result(f"⏳ 正在签到 {len(accounts)} 个账号，请稍候…")
-        results = await self._sign_accounts(accounts)
-
-        async with self._store_lock:
-            all_accounts = await self._load_accounts()
-            self._apply_results(all_accounts, results)
-            await self._save_accounts(all_accounts)
-
-        yield event.plain_result(self._format_results(results))
-
     @filter.command("sb帮助", alias={"sbhelp", "sb_help"})
     async def sb_help(self, event: AstrMessageEvent):
         """查看使用帮助"""
@@ -399,106 +1138,10 @@ class SBUniversePlugin(Star):
         yield event.plain_result(HELP_TEXT)
 
     # ------------------------------------------------------------------
-    # 签到执行
-    # ------------------------------------------------------------------
-    async def _sign_accounts(self, accounts: list[dict]) -> list[tuple[dict, SignResult]]:
-        """串行签到（避免并发触发风控），返回 (账号, 结果) 列表"""
-        monthly_ids = self.config.get("monthly_reward_ids", [2001, 2002, 2003, 2004]) or []
-        results: list[tuple[dict, SignResult]] = []
-
-        client = self._new_client()
-        try:
-            for acc in accounts:
-                token = str(acc.get("token", ""))
-                role_name = str(acc.get("role_name", ""))
-                if not token:
-                    results.append((acc, SignResult(role_name=role_name, message="Token 缺失")))
-                    continue
-                try:
-                    result = await sign_account(
-                        client,
-                        token,
-                        monthly_reward_ids=monthly_ids,
-                        known_role_name=role_name,
-                    )
-                except Exception as e:      # 单账号异常不影响其他账号
-                    self.logger.error(f"[SB] 账号 {role_name} 签到异常: {e}")
-                    result = SignResult(role_name=role_name, message=f"签到异常：{e}")
-                results.append((acc, result))
-                await asyncio.sleep(1)      # 账号之间稍作间隔
-        finally:
-            await client.close()
-
-        return results
-
-    @staticmethod
-    def _apply_results(all_accounts: list[dict], results: list[tuple[dict, SignResult]]) -> None:
-        """把签到结果写回账号记录（用于列表状态与当天去重）
-
-        注意：结果里的账号对象可能来自上一次 KV 读取，不能直接原地修改，
-        需按 unique_id / token 在最新列表中定位目标记录。
-        """
-        today = datetime.now().strftime("%Y-%m-%d")
-
-        index: dict[tuple[str, str], dict] = {}
-        for record in all_accounts:
-            if not isinstance(record, dict):
-                continue
-            uid = str(record.get("unique_id") or "")
-            token = str(record.get("token") or "")
-            if uid:
-                index[("uid", uid)] = record
-            if token:
-                index[("token", token)] = record
-
-        for acc, result in results:
-            candidates = [
-                ("uid", str(result.unique_id or "")),
-                ("uid", str(acc.get("unique_id") or "")),
-                ("token", str(acc.get("token") or "")),
-            ]
-            target = next(
-                (index[key] for key in candidates if key[1] and key in index),
-                None,
-            )
-            if target is None:
-                continue
-
-            target["role_name"] = result.role_name or target.get("role_name", "")
-            if result.unique_id:
-                target["unique_id"] = result.unique_id
-            target["last_sign_date"] = today
-            if result.token_invalid:
-                target["last_status"] = "invalid"
-            elif result.ok or result.already_signed:
-                target["last_status"] = "ok"
-            else:
-                target["last_status"] = "error"
-
-    @staticmethod
-    def _format_results(results: list[tuple[dict, SignResult]]) -> str:
-        """格式化签到结果为文本"""
-        today = datetime.now().strftime("%Y-%m-%d")
-        lines = [f"【300英雄宅基地签到】{today}", "━━━━━━━━━━━━"]
-
-        for _, result in results:
-            detail = result.message or ("签到成功" if result.ok else "签到失败")
-            if result.claimed:
-                detail += f"，领取 {result.claimed} 项奖励"
-            if result.token_invalid:
-                detail += "\n   ↳ 请私聊 /sb添加 <token> 重新添加"
-            lines.append(f"{result.status_icon} {result.role_name}：{detail}")
-
-        success = sum(1 for _, r in results if r.ok or r.already_signed)
-        lines.append("━━━━━━━━━━━━")
-        lines.append(f"成功 {success} / 共 {len(results)} 个账号")
-        return "\n".join(lines)
-
-    # ------------------------------------------------------------------
-    # 每日自动签到
+    # 每日自动任务
     # ------------------------------------------------------------------
     async def _auto_sign_loop(self) -> None:
-        """每天在配置时间执行签到"""
+        """每天在配置时间执行完整日常任务"""
         while True:
             try:
                 hour, minute = _parse_clock(self.config.get("auto_sign_time", "08:00"))
@@ -509,59 +1152,64 @@ class SBUniversePlugin(Star):
 
                 wait_seconds = (target - now).total_seconds()
                 self.logger.info(
-                    f"[SB] 下次自动签到：{target.strftime('%Y-%m-%d %H:%M:%S')}"
+                    f"[SB] 下次自动任务：{target.strftime('%Y-%m-%d %H:%M:%S')}"
                     f"（{wait_seconds / 3600:.1f} 小时后）"
                 )
                 await asyncio.sleep(wait_seconds)
 
-                await self._run_auto_sign()
+                await self._run_auto_tasks()
 
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                self.logger.error(f"[SB] 自动签到循环异常: {e}")
+                self.logger.error(f"[SB] 自动任务循环异常: {e}")
                 await asyncio.sleep(60)
 
-    async def _run_auto_sign(self) -> None:
-        """执行所有账号的自动签到，并按用户推送到各自私聊会话"""
+    async def _run_auto_tasks(self) -> None:
+        """执行所有账号的自动任务，并按用户推送到各自私聊会话"""
         accounts = await self._load_accounts()
         if not accounts:
-            self.logger.info("[SB] 没有已添加的账号，跳过自动签到")
+            self.logger.info("[SB] 没有已添加的账号，跳过自动任务")
             return
 
-        # 今天已成功签到的账号跳过（AstrBot 重启后不重复签到）
         today = datetime.now().strftime("%Y-%m-%d")
         pending = [
             a for a in accounts
-            if not (a.get("last_sign_date") == today and a.get("last_status") in ("ok", "invalid"))
+            if not (a.get("last_run_date") == today and a.get("last_status") == "ok")
         ]
         if not pending:
-            self.logger.info("[SB] 所有账号今日已签到，跳过")
+            self.logger.info("[SB] 所有账号今日已执行，跳过")
             return
 
-        self.logger.info(f"[SB] 开始自动签到，共 {len(pending)} 个账号")
-        results = await self._sign_accounts(pending)
+        if self._run_lock.locked():
+            self.logger.warning("[SB] 已有任务在执行，本次自动任务跳过")
+            return
 
-        async with self._store_lock:
-            all_accounts = await self._load_accounts()
-            self._apply_results(all_accounts, results)
-            await self._save_accounts(all_accounts)
+        async with self._run_lock:
+            self.logger.info(f"[SB] 开始自动任务，共 {len(pending)} 个账号")
+            results = await self._run_accounts(pending, full=True)
 
-        self.logger.info("[SB] 自动签到完成：\n" + self._format_results(results))
+            async with self._store_lock:
+                all_accounts = await self._load_accounts()
+                self._apply_reports(all_accounts, results)
+                await self._save_accounts(all_accounts)
+
+        self.logger.info("[SB] 自动任务完成：\n" + self._format_reports(results))
 
         if not self.config.get("push_result", True):
             return
 
         # 按用户分组推送，避免把别人的账号信息发给你
-        grouped: dict[str, list[tuple[dict, SignResult]]] = {}
-        for acc, result in results:
+        grouped: dict[str, list[tuple[dict, TaskReport]]] = {}
+        for acc, report in results:
             umo = str(acc.get("umo", ""))
             if umo:
-                grouped.setdefault(umo, []).append((acc, result))
+                grouped.setdefault(umo, []).append((acc, report))
 
         for umo, group in grouped.items():
             try:
-                text = self._format_results(group)
-                await self.context.send_message(umo, MessageChain().message(text))
+                await self.context.send_message(
+                    umo, MessageChain().message(self._format_reports(group))
+                )
             except Exception as e:
-                self.logger.error(f"[SB] 推送签到结果失败 ({umo}): {e}")
+                self.logger.error(f"[SB] 推送结果失败 ({umo}): {e}")
