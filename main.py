@@ -57,7 +57,6 @@ from sb_api import (           # noqa: E402  （必须在 sb_api 加载之后）
     NetworkError,
     TokenInvalidError,
     fetch_profile,
-    sign_account,
 )
 
 PLUGIN_NAME = "astrbot_plugin_sb_universe"
@@ -69,19 +68,18 @@ TASK_POST_TABS_ID = 401
 
 HELP_TEXT = """【300英雄宅基地】自动日常任务
 
-📌 指令（Token 相关操作仅限私聊）
-• /sb任务          执行完整日常任务
-• /sb签到          只做签到 + 领奖（快速）
-• /sb添加 <token>  添加账号
-• /sb列表          查看我添加的账号
+📌 指令（仅「添加账号」需要在私聊中进行，其余指令不限）
+• /sb签到          执行全部日常任务
+• /sb添加 <token>  添加账号（仅私聊，避免 Token 泄露）
+• /sb列表          查看已添加的账号
 • /sb删除 <序号>   删除账号
 • /sb帮助          查看本帮助
 
-📋 自动任务包含
+📋 日常任务包含
 签到、查询战绩、共鸣引擎、发帖（含图文帖）、浏览、点赞、收藏、评论、
 关注（关注后自动取关）、购买道具、分享帖子/战绩、任务缺口闭环补足、领取全部奖励
 
-⏰ 每天定时自动执行完整任务，结果推送到添加账号的私聊
+⏰ 每天定时自动执行，结果推送到添加账号的私聊
 ⚙️ 执行时间与开关可在 AstrBot WebUI 的插件配置中修改
 
 🔑 获取 Token：
@@ -762,8 +760,8 @@ class SBUniversePlugin(Star):
     # ------------------------------------------------------------------
     # 任务执行
     # ------------------------------------------------------------------
-    async def _run_account_tasks(self, acc: dict, full: bool) -> TaskReport:
-        """执行单个账号的任务（full=True 完整日常，False 仅签到）"""
+    async def _run_account_tasks(self, acc: dict) -> TaskReport:
+        """执行单个账号的完整日常任务"""
         role_name = str(acc.get("role_name") or "未知角色")
         token = str(acc.get("token") or "")
         if not token:
@@ -786,17 +784,6 @@ class SBUniversePlugin(Star):
             return report
 
         try:
-            if not full:
-                monthly = self.config.get("monthly_reward_ids", [2001, 2002, 2003, 2004]) or []
-                result = await sign_account(client, token, monthly, role_name)
-                report = TaskReport(role_name=result.role_name,
-                                    token_invalid=result.token_invalid)
-                detail = result.message
-                if result.claimed:
-                    detail += f"，领取 {result.claimed} 项奖励"
-                report.add("签到", result.ok or result.already_signed, detail)
-                return report
-
             runner = TaskRunner(
                 client, token, profile, self.config, self.logger,
                 delay=self.config.get("request_delay", 1.0),
@@ -814,12 +801,11 @@ class SBUniversePlugin(Star):
         finally:
             await client.close()
 
-    async def _run_accounts(self, accounts: list[dict],
-                            full: bool) -> list[tuple[dict, TaskReport]]:
+    async def _run_accounts(self, accounts: list[dict]) -> list[tuple[dict, TaskReport]]:
         """串行执行多个账号，返回 (账号, 报告)"""
         results: list[tuple[dict, TaskReport]] = []
         for acc in accounts:
-            results.append((acc, await self._run_account_tasks(acc, full)))
+            results.append((acc, await self._run_account_tasks(acc)))
             await asyncio.sleep(1)
         return results
 
@@ -886,16 +872,16 @@ class SBUniversePlugin(Star):
     # ------------------------------------------------------------------
     # 指令
     # ------------------------------------------------------------------
-    @filter.command("sb任务", alias={"sbtask", "sb_task"})
-    async def sb_task(self, event: AstrMessageEvent):
-        """执行完整日常任务"""
+    @filter.command("sb签到", alias={"sbsign", "sb_sign", "sb任务", "sbtask", "sb_task"})
+    async def sb_sign(self, event: AstrMessageEvent):
+        """执行全部日常任务（签到即完整日常，不区分快速/完整两种模式）"""
         event.stop_event()
 
         owner = event.get_sender_id()
         accounts = self._owned(await self._load_accounts(), owner)
         if not accounts:
             yield event.plain_result(
-                "你还没有添加账号。\n请私聊发送 /sb添加 <token> 添加，详见 /sb帮助。"
+                "你还没有添加账号。\n发送 /sb添加 <token> 添加（需私聊），详见 /sb帮助。"
             )
             return
 
@@ -905,39 +891,11 @@ class SBUniversePlugin(Star):
 
         async with self._run_lock:
             yield event.plain_result(
-                f"🔄 开始执行完整日常任务（{len(accounts)} 个账号）\n"
-                f"包含发帖/浏览/点赞/收藏/关注/购买/共鸣/分享/领奖，"
+                f"🔄 开始执行日常任务（{len(accounts)} 个账号）\n"
+                f"包含签到/发帖/浏览/点赞/收藏/关注/购买/共鸣/分享/领奖，"
                 f"预计需要几分钟，完成后会发送结果…"
             )
-            results = await self._run_accounts(accounts, full=True)
-
-            async with self._store_lock:
-                all_accounts = await self._load_accounts()
-                self._apply_reports(all_accounts, results)
-                await self._save_accounts(all_accounts)
-
-            yield event.plain_result(self._format_reports(results))
-
-    @filter.command("sb签到", alias={"sbsign", "sb_sign"})
-    async def sb_sign(self, event: AstrMessageEvent):
-        """快速签到（只签到 + 领奖）"""
-        event.stop_event()
-
-        owner = event.get_sender_id()
-        accounts = self._owned(await self._load_accounts(), owner)
-        if not accounts:
-            yield event.plain_result(
-                "你还没有添加账号。\n请私聊发送 /sb添加 <token> 添加，详见 /sb帮助。"
-            )
-            return
-
-        if self._run_lock.locked():
-            yield event.plain_result("⏳ 已有任务正在执行，请等当前批次结束后再试。")
-            return
-
-        async with self._run_lock:
-            yield event.plain_result(f"⏳ 正在签到 {len(accounts)} 个账号，请稍候…")
-            results = await self._run_accounts(accounts, full=False)
+            results = await self._run_accounts(accounts)
 
             async with self._store_lock:
                 all_accounts = await self._load_accounts()
@@ -1015,7 +973,7 @@ class SBUniversePlugin(Star):
                     "last_status": "",
                 })
                 saved = await self._save_accounts(accounts)
-                total = len(self._owned(accounts, owner))
+                total = len(accounts)
 
         if duplicate is not None:
             yield event.plain_result(
@@ -1027,28 +985,33 @@ class SBUniversePlugin(Star):
             yield event.plain_result("❌ 保存失败，请查看 AstrBot 日志。")
             return
 
+        # 添加结果仅回给操作者本人（本指令已限定私聊，回复即为私聊消息）
+        role_id = profile.get("role_id") or "-"
+        account_id = profile.get("account_id") or "-"
         yield event.plain_result(
-            f"✅ 添加成功！\n角色：{role_name}\n"
-            f"你当前共有 {total} 个账号。\n"
-            f"发送 /sb任务 执行完整日常，/sb签到 快速签到。"
+            f"✅ 添加成功！\n"
+            f"账号名称：{role_name}\n"
+            f"角色ID：{role_id}\n"
+            f"账号ID：{account_id}\n"
+            f"Token：{_mask_token(token)}\n"
+            f"当前共 {total} 个账号。\n"
+            f"发送 /sb签到 执行日常任务。"
         )
 
     @filter.command("sb列表", alias={"sblist", "sb_list"})
     async def sb_list(self, event: AstrMessageEvent):
-        """查看我添加的账号（仅限私聊）"""
+        """查看已添加的全部账号"""
         event.stop_event()
 
-        if not event.is_private_chat():
-            yield event.plain_result("🔒 账号列表包含敏感信息，请私聊查看。")
-            return
-
-        accounts = self._owned(await self._load_accounts(), event.get_sender_id())
+        accounts = await self._load_accounts()
         if not accounts:
-            yield event.plain_result("你还没有添加账号。\n私聊发送 /sb添加 <token> 开始使用。")
+            yield event.plain_result(
+                "还没有添加任何账号。\n发送 /sb添加 <token> 添加（需私聊）。"
+            )
             return
 
         today = datetime.now().strftime("%Y-%m-%d")
-        lines = [f"【我的账号】共 {len(accounts)} 个", ""]
+        lines = [f"【已添加账号】共 {len(accounts)} 个", ""]
         for index, acc in enumerate(accounts, 1):
             status = {
                 "ok": "今日已执行",
@@ -1061,19 +1024,14 @@ class SBUniversePlugin(Star):
                 f"{index}. {acc.get('role_name') or '未知角色'}\n"
                 f"   Token：{_mask_token(acc.get('token', ''))}｜{status}"
             )
-        lines.append("\n/sb任务 执行完整日常，/sb删除 <序号> 删除账号")
+        lines.append("\n/sb签到 执行日常任务，/sb删除 <序号> 删除账号")
         yield event.plain_result("\n".join(lines))
 
     @filter.command("sb删除", alias={"sbdel", "sb_del"})
     async def sb_del(self, event: AstrMessageEvent, target: str = ""):
-        """删除账号：/sb删除 <序号>（仅限私聊）"""
+        """删除账号：/sb删除 <序号>（序号同 /sb列表）"""
         event.stop_event()
 
-        if not event.is_private_chat():
-            yield event.plain_result("🔒 账号操作请在私聊中进行。")
-            return
-
-        owner = event.get_sender_id()
         target = target.strip()
         if not target:
             yield event.plain_result("用法：/sb删除 <序号>\n序号可通过 /sb列表 查看。")
@@ -1086,34 +1044,28 @@ class SBUniversePlugin(Star):
 
         async with self._store_lock:
             accounts = await self._load_accounts()
-            mine = self._owned(accounts, owner)
-            if not mine:
+            if not accounts:
                 has_accounts = False
             else:
+                # 序号与 /sb列表 一致（全局序号）
                 if target.isdigit():
                     index = int(target)
-                    if 1 <= index <= len(mine):
-                        removed = mine[index - 1]
+                    if 1 <= index <= len(accounts):
+                        removed = accounts[index - 1]
                 if removed is None:
                     removed = next(
-                        (a for a in mine if str(a.get("role_name", "")) == target),
+                        (a for a in accounts if str(a.get("role_name", "")) == target),
                         None,
                     )
 
                 if removed is not None:
                     removed_token = removed.get("token")
-                    accounts = [
-                        a for a in accounts
-                        if not (
-                            str(a.get("owner", "")) == str(owner)
-                            and a.get("token") == removed_token
-                        )
-                    ]
+                    accounts = [a for a in accounts if a.get("token") != removed_token]
                     saved = await self._save_accounts(accounts)
-                    remaining = len(self._owned(accounts, owner))
+                    remaining = len(accounts)
 
         if not has_accounts:
-            yield event.plain_result("你还没有添加账号。")
+            yield event.plain_result("还没有添加任何账号。")
             return
 
         if removed is None:
@@ -1187,7 +1139,7 @@ class SBUniversePlugin(Star):
 
         async with self._run_lock:
             self.logger.info(f"[SB] 开始自动任务，共 {len(pending)} 个账号")
-            results = await self._run_accounts(pending, full=True)
+            results = await self._run_accounts(pending)
 
             async with self._store_lock:
                 all_accounts = await self._load_accounts()
