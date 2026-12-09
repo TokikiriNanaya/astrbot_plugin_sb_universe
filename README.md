@@ -24,6 +24,7 @@
 - 🔁 **任务闭环补足**：检查今日任务缺口 → 补足 → 复查，最多 3 轮；某类型补足后缺口无进展会自动停止，不无限重试
 - 🧹 **帖子自动清理**：只删除脚本生成的任务帖（标题+简介双重校验），不会误删你的帖子；发帖超时会先确认是否已发布，避免重复发帖
 - 🔐 **Token 仅限私聊添加**：Token 等同于账号登录凭据，群聊中一律拒绝；其余指令不限场合
+- 🚨 **Token 失效处理**：检测到失效即标记该账号、私聊通知添加者，并停止后续执行，直到重新添加新 Token
 - 🏷️ **账号名称回显**：添加成功会返回账号名称、角色ID、账号ID 与脱敏 Token
 - ⏰ **每日定时**：结果自动推送到添加账号的私聊（走 AstrBot 自带推送）
 - 📅 **当天去重**：同一天重启 AstrBot 不会重复执行
@@ -47,7 +48,7 @@ git clone https://github.com/TokikiriNanaya/astrbot_plugin_sb_universe
 | 指令 | 别名 | 说明 |
 |------|------|------|
 | `/sb签到` | `sbsign`、`sb任务`、`sbtask` | 执行**全部**日常任务（耗时几分钟） |
-| `/sb添加 <token>` | `sbadd` | 添加账号（**仅私聊**），回复回显账号名称 |
+| `/sb添加 <token>` | `sbadd` | 添加账号（**仅私聊**）；同名账号会更新 Token 并恢复执行 |
 | `/sb列表` | `sblist` | 查看所有已添加账号，Token 脱敏 |
 | `/sb删除 <序号>` | `sbdel` | 按序号删除账号（序号同列表），也支持按账号名称 |
 | `/sb帮助` | `sbhelp` | 查看帮助 |
@@ -73,7 +74,8 @@ git clone https://github.com/TokikiriNanaya/astrbot_plugin_sb_universe
 | `auto_sign_enable` | bool | `true` | 是否每天自动执行完整任务 |
 | `auto_sign_time` | string | `08:00` | 自动执行时间（24 小时制，服务器时区） |
 | `push_result` | bool | `true` | 完成后推送到添加账号的私聊 |
-| `monthly_reward_ids` | list | `[2001,2002,2003,2004]` | 月度累计签到奖励 ID，留空关闭 |
+| `monthly_reward_ids` | list | `["2001","2002","2003","2004"]` | 月度累计签到奖励 ID（字符串列表），清空则不领取 |
+| `notify_token_invalid` | bool | `true` | Token 失效时私聊通知添加者 |
 | `resonance_reward_id` | string | `3003` | 共鸣引擎奖励任务 ID，留空关闭 |
 | `request_delay` | float | `1.0` | 任务步骤间隔（秒），过小易触发风控 |
 | `max_extra_posts` | int | `5` | 补足时最多额外发帖数 |
@@ -117,6 +119,13 @@ astrbot_plugin_sb_universe/
 关注任务、图文帖、发帖幂等确认、任务无进展检测等细节逻辑也已一并移植。
 
 ## 📝 更新日志
+
+### v1.3.0
+
+- 🚨 新增 Token 失效处理：检测到失效后标记账号（`invalid`）、私聊通知添加者一次，并停止该账号后续执行
+- 🔄 重新添加同名账号的 Token 即视为更新，自动清除失效标记并恢复执行（以账号名称为唯一标识）
+- 🎛️ 新增配置项 `notify_token_invalid`（默认开启）
+- 🐛 修复「月度累计签到奖励ID」配置项一直 loading：`list` 类型仅支持字符串数组，且 `editor_mode` 只适用于 `text` 类型
 
 ### v1.2.0
 

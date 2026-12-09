@@ -809,6 +809,80 @@ class SBUniversePlugin(Star):
             await asyncio.sleep(1)
         return results
 
+    @staticmethod
+    def _match_account_record(all_accounts: list[dict], acc: dict) -> Optional[dict]:
+        """以「账号名称」为唯一标识匹配记录（回退 unique_id / token）"""
+        role_name = str(acc.get("role_name") or "")
+        if role_name:
+            for rec in all_accounts:
+                if str(rec.get("role_name") or "") == role_name:
+                    return rec
+        uid = str(acc.get("unique_id") or "")
+        if uid:
+            for rec in all_accounts:
+                if str(rec.get("unique_id") or "") == uid:
+                    return rec
+        token = str(acc.get("token") or "")
+        if token:
+            for rec in all_accounts:
+                if rec.get("token") == token:
+                    return rec
+        return None
+
+    def _mark_invalid_tokens(self, results: list[tuple[dict, TaskReport]],
+                             all_accounts: list[dict]) -> list[dict]:
+        """标记 Token 失效的账号，返回本次需要推送通知的记录
+
+        每个账号只在「由有效变为失效」时通知一次，之后不再重复打扰；
+        标记后再执行任务时会直接跳过该账号，直到用户重新添加新 Token。
+        """
+        notify_enabled = bool(self.config.get("notify_token_invalid", True))
+        today = datetime.now().strftime("%Y-%m-%d")
+        to_notify: list[dict] = []
+
+        for acc, report in results:
+            if not report.token_invalid:
+                continue
+            record = self._match_account_record(all_accounts, acc)
+            if record is None:
+                continue
+
+            was_invalid = bool(record.get("invalid"))
+            record["invalid"] = True
+            record["invalid_at"] = _now_str()
+            record["last_status"] = "invalid"
+            record["last_run_date"] = today
+
+            if was_invalid or not notify_enabled:
+                continue
+            if not str(record.get("umo") or ""):
+                self.logger.warning(
+                    f"[SB] 账号 {record.get('role_name')} Token 失效，但缺少推送会话"
+                )
+                continue
+            to_notify.append(record)
+
+        return to_notify
+
+    async def _notify_invalid_tokens(self, records: list[dict]) -> None:
+        """私聊通知添加者：该账号 Token 已失效"""
+        for record in records:
+            role_name = record.get("role_name") or "未知角色"
+            umo = str(record.get("umo") or "")
+            try:
+                await self.context.send_message(umo, MessageChain().message(
+                    "【300英雄宅基地】⚠️ 账号 Token 已失效\n\n"
+                    f"账号名称：{role_name}\n"
+                    f"时间：{_now_str()}\n\n"
+                    "已停止该账号的自动任务，后续不会再尝试执行。\n"
+                    "请重新获取 Token 后私聊发送：\n"
+                    "/sb添加 <新token>\n\n"
+                    "账号名称不变时会直接更新 Token，更新后自动恢复。"
+                ))
+                self.logger.info(f"[SB] 已私聊通知 Token 失效：{role_name}")
+            except Exception as e:
+                self.logger.error(f"[SB] Token 失效通知发送失败 ({role_name}): {e}")
+
     def _apply_reports(self, all_accounts: list[dict],
                        results: list[tuple[dict, TaskReport]]) -> None:
         """把执行结果写回账号记录（按 unique_id / token 匹配最新列表中的对象）"""
@@ -878,11 +952,20 @@ class SBUniversePlugin(Star):
         event.stop_event()
 
         owner = event.get_sender_id()
-        accounts = self._owned(await self._load_accounts(), owner)
+        mine = self._owned(await self._load_accounts(), owner)
+        # Token 失效的账号已被标记，不再尝试执行
+        accounts = [a for a in mine if not a.get("invalid")]
         if not accounts:
-            yield event.plain_result(
-                "你还没有添加账号。\n发送 /sb添加 <token> 添加（需私聊），详见 /sb帮助。"
-            )
+            if mine:
+                yield event.plain_result(
+                    "⚠️ 你添加的账号 Token 均已失效，已停止自动执行。\n"
+                    "请重新获取 Token 后私聊发送 /sb添加 <token> 更新"
+                    "（账号名称不变时会直接更新，不会重复添加）。"
+                )
+            else:
+                yield event.plain_result(
+                    "你还没有添加账号。\n发送 /sb添加 <token> 添加（需私聊），详见 /sb帮助。"
+                )
             return
 
         if self._run_lock.locked():
@@ -899,8 +982,10 @@ class SBUniversePlugin(Star):
 
             async with self._store_lock:
                 all_accounts = await self._load_accounts()
+                invalid_to_notify = self._mark_invalid_tokens(results, all_accounts)
                 self._apply_reports(all_accounts, results)
                 await self._save_accounts(all_accounts)
+            await self._notify_invalid_tokens(invalid_to_notify)
 
             yield event.plain_result(self._format_reports(results))
 
@@ -950,18 +1035,47 @@ class SBUniversePlugin(Star):
         role_name = profile["role_name"]
 
         duplicate: Optional[dict] = None
+        updated = False
         saved = False
         total = 0
         async with self._store_lock:
             accounts = await self._load_accounts()
-            duplicate = next(
-                (
-                    a for a in accounts
-                    if a.get("token") == token or a.get("unique_id") == unique_id
-                ),
+            # 以「账号名称」为唯一标识匹配已有账号（Token 变更后重新添加即视为更新）
+            existing = next(
+                (a for a in accounts if str(a.get("role_name") or "") == role_name),
                 None,
             )
-            if duplicate is None:
+            if existing is None:
+                existing = next(
+                    (
+                        a for a in accounts
+                        if a.get("unique_id") == unique_id or a.get("token") == token
+                    ),
+                    None,
+                )
+
+            if existing is not None and existing.get("token") == token \
+                    and not existing.get("invalid"):
+                # 同一个仍然有效的 Token，无需重复添加
+                duplicate = existing
+            elif existing is not None:
+                # 账号已存在但 Token 变了（或之前失效）：更新 Token 并恢复执行
+                existing.update({
+                    "token": token,
+                    "unique_id": unique_id,
+                    "role_name": role_name,
+                    "owner": owner,
+                    "umo": event.unified_msg_origin,
+                    "invalid": False,
+                    "invalid_at": "",
+                    "last_status": "",
+                    "last_run_date": "",
+                    "updated_at": _now_str(),
+                })
+                saved = await self._save_accounts(accounts)
+                updated = True
+                total = len(accounts)
+            else:
                 accounts.append({
                     "token": token,
                     "unique_id": unique_id,
@@ -969,6 +1083,8 @@ class SBUniversePlugin(Star):
                     "owner": owner,
                     "umo": event.unified_msg_origin,
                     "added_at": _now_str(),
+                    "invalid": False,
+                    "invalid_at": "",
                     "last_run_date": "",
                     "last_status": "",
                 })
@@ -977,7 +1093,7 @@ class SBUniversePlugin(Star):
 
         if duplicate is not None:
             yield event.plain_result(
-                f"⚠️ 该账号（{duplicate.get('role_name') or role_name}）已在列表中，无需重复添加。"
+                f"⚠️ 账号「{duplicate.get('role_name') or role_name}」的 Token 与列表中一致且有效，无需重复添加。"
             )
             return
 
@@ -988,14 +1104,16 @@ class SBUniversePlugin(Star):
         # 添加结果仅回给操作者本人（本指令已限定私聊，回复即为私聊消息）
         role_id = profile.get("role_id") or "-"
         account_id = profile.get("account_id") or "-"
+        title = "已更新 Token" if updated else "添加成功"
+        tip = "该账号已恢复自动执行。" if updated else "发送 /sb签到 执行日常任务。"
         yield event.plain_result(
-            f"✅ 添加成功！\n"
+            f"✅ {title}！\n"
             f"账号名称：{role_name}\n"
             f"角色ID：{role_id}\n"
             f"账号ID：{account_id}\n"
             f"Token：{_mask_token(token)}\n"
             f"当前共 {total} 个账号。\n"
-            f"发送 /sb签到 执行日常任务。"
+            f"{tip}"
         )
 
     @filter.command("sb列表", alias={"sblist", "sb_list"})
@@ -1013,13 +1131,15 @@ class SBUniversePlugin(Star):
         today = datetime.now().strftime("%Y-%m-%d")
         lines = [f"【已添加账号】共 {len(accounts)} 个", ""]
         for index, acc in enumerate(accounts, 1):
-            status = {
-                "ok": "今日已执行",
-                "partial": "今日部分失败",
-                "invalid": "Token 已失效",
-            }.get(acc.get("last_status"), "今日未执行")
-            if acc.get("last_run_date") != today:
-                status = "今日未执行"
+            if acc.get("invalid"):
+                status = "❌ Token 已失效（已停止执行）"
+            else:
+                status = {
+                    "ok": "今日已执行",
+                    "partial": "今日部分失败",
+                }.get(acc.get("last_status"), "今日未执行")
+                if acc.get("last_run_date") != today:
+                    status = "今日未执行"
             lines.append(
                 f"{index}. {acc.get('role_name') or '未知角色'}\n"
                 f"   Token：{_mask_token(acc.get('token', ''))}｜{status}"
@@ -1125,12 +1245,20 @@ class SBUniversePlugin(Star):
             return
 
         today = datetime.now().strftime("%Y-%m-%d")
+        # Token 已失效的账号不再尝试执行，等待用户重新添加
+        invalid_accounts = [a for a in accounts if a.get("invalid")]
         pending = [
             a for a in accounts
-            if not (a.get("last_run_date") == today and a.get("last_status") == "ok")
+            if not a.get("invalid")
+            and not (a.get("last_run_date") == today and a.get("last_status") == "ok")
         ]
+        if invalid_accounts:
+            self.logger.info(
+                f"[SB] 跳过 {len(invalid_accounts)} 个 Token 已失效的账号"
+                f"（{'、'.join(str(a.get('role_name')) for a in invalid_accounts)}）"
+            )
         if not pending:
-            self.logger.info("[SB] 所有账号今日已执行，跳过")
+            self.logger.info("[SB] 没有需要执行的账号（今日已执行或 Token 失效）")
             return
 
         if self._run_lock.locked():
@@ -1143,8 +1271,10 @@ class SBUniversePlugin(Star):
 
             async with self._store_lock:
                 all_accounts = await self._load_accounts()
+                invalid_to_notify = self._mark_invalid_tokens(results, all_accounts)
                 self._apply_reports(all_accounts, results)
                 await self._save_accounts(all_accounts)
+            await self._notify_invalid_tokens(invalid_to_notify)
 
         self.logger.info("[SB] 自动任务完成：\n" + self._format_reports(results))
 

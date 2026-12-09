@@ -17,9 +17,14 @@
   "monthly_reward_ids": {
     "description": "月度累计签到奖励ID（3天/7天/15天/28天）",
     "type": "list",
-    "hint": "签到后自动领取，未达天数时领取失败属正常现象，可留空关闭",
-    "default": [2001, 2002, 2003, 2004],
-    "editor_mode": true
+    "hint": "签到后自动领取，未达天数时领取失败属正常现象；清空则不领取",
+    "default": ["2001", "2002", "2003", "2004"]
+  },
+  "notify_token_invalid": {
+    "description": "Token 失效时私聊通知添加者",
+    "type": "bool",
+    "default": true,
+    "hint": "检测到 Token 失效会标记该账号并停止后续执行，直到重新添加新 Token"
   },
   "resonance_reward_id": {
     "description": "共鸣引擎奖励任务ID",
