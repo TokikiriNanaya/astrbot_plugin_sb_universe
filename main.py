@@ -78,6 +78,12 @@ javascript:(()=>{try{const v=localStorage.getItem('ClientToken');if(!v){alert('�
 5. 提示「获取成功」即已复制到剪贴板（若弹出输入框请手动复制其中内容）
 6. 私聊发送：/sb 添加 <token>
 
+⚠️ 重要：重复登录会顶号
+300 宇宙同一账号重复登录会把之前的登录顶下线，旧 Token 会立即失效。
+• 获取 Token 后，请不要再在其它浏览器 / 设备上登录该账号
+• 如果确实需要重新登录，登录后必须重新获取 Token，并用 /sb 添加 更新
+• 插件检测到 Token 失效会私聊通知你，并停止该账号的自动任务
+
 ⚠️ Token 等同于账号登录凭据，请勿发到群聊或提供给他人。"""
 
 HELP_TEXT = """【300英雄宅基地】自动日常任务
@@ -767,6 +773,21 @@ class SBUniversePlugin(Star):
     def _owned(accounts: list[dict], owner: str) -> list[dict]:
         return [a for a in accounts if str(a.get("owner", "")) == str(owner)]
 
+    async def _send_message(self, event: AstrMessageEvent, text: str) -> bool:
+        """主动向当前会话推送消息
+
+        不走事件结果链：部分环境（astrbot_enhance_mode 等）会在
+        after_message_sent 阶段停止事件传播，导致后续 yield 的消息发不出去。
+        """
+        try:
+            await self.context.send_message(
+                event.unified_msg_origin, MessageChain().message(text)
+            )
+            return True
+        except Exception as e:
+            self.logger.error(f"[SB] 主动发送消息失败: {e}")
+            return False
+
     # ------------------------------------------------------------------
     # 任务执行
     # ------------------------------------------------------------------
@@ -785,7 +806,7 @@ class SBUniversePlugin(Star):
         except TokenInvalidError:
             await client.close()
             report = TaskReport(role_name=role_name, token_invalid=True)
-            report.add("Token 校验", False, "已失效，请私聊 /sb添加 重新添加")
+            report.add("Token 校验", False, "已失效，请私聊 /sb 添加 重新添加")
             return report
         except (NetworkError, SBError) as e:
             await client.close()
@@ -886,7 +907,7 @@ class SBUniversePlugin(Star):
                     f"时间：{_now_str()}\n\n"
                     "已停止该账号的自动任务，后续不会再尝试执行。\n"
                     "请重新获取 Token 后私聊发送：\n"
-                    "/sb添加 <新token>\n\n"
+                    "/sb 添加 <新token>\n\n"
                     "账号名称不变时会直接更新 Token，更新后自动恢复。"
                 ))
                 self.logger.info(f"[SB] 已私聊通知 Token 失效：{role_name}")
@@ -966,12 +987,12 @@ class SBUniversePlugin(Star):
             if mine:
                 yield event.plain_result(
                     "⚠️ 你添加的账号 Token 均已失效，已停止自动执行。\n"
-                    "请重新获取 Token 后私聊发送 /sb添加 <token> 更新"
+                    "请重新获取 Token 后私聊发送 /sb 添加 <token> 更新"
                     "（账号名称不变时会直接更新，不会重复添加）。"
                 )
             else:
                 yield event.plain_result(
-                    "你还没有添加账号。\n发送 /sb添加 <token> 添加（需私聊），详见 /sb帮助。"
+                    "你还没有添加账号。\n发送 /sb 添加 <token> 添加（需私聊），详见 /sb帮助。"
                 )
             return
 
@@ -979,12 +1000,15 @@ class SBUniversePlugin(Star):
             yield event.plain_result("⏳ 已有任务正在执行，请等当前批次结束后再试。")
             return
 
+        # 长任务先主动推送一条即时反馈（不依赖 yield，避免被 after_message_sent 钩子中断）
+        await self._send_message(
+            event,
+            f"🔄 开始执行日常任务（{len(accounts)} 个账号）\n"
+            f"包含签到/发帖/浏览/点赞/收藏/关注/购买/共鸣/分享/领奖，"
+            f"预计需要几分钟，完成后会发送结果…",
+        )
+
         async with self._run_lock:
-            yield event.plain_result(
-                f"🔄 开始执行日常任务（{len(accounts)} 个账号）\n"
-                f"包含签到/发帖/浏览/点赞/收藏/关注/购买/共鸣/分享/领奖，"
-                f"预计需要几分钟，完成后会发送结果…"
-            )
             results = await self._run_accounts(accounts)
 
             async with self._store_lock:
@@ -994,7 +1018,10 @@ class SBUniversePlugin(Star):
                 await self._save_accounts(all_accounts)
             await self._notify_invalid_tokens(invalid_to_notify)
 
-            yield event.plain_result(self._format_reports(results))
+        # 结果同样主动推送，避免第二次 yield 被事件钩子拦掉
+        text = self._format_reports(results)
+        if not await self._send_message(event, text):
+            yield event.plain_result(text)
 
     async def _cmd_add(self, event: AstrMessageEvent, token: str = ""):
         """添加账号（仅限私聊）"""
@@ -1015,8 +1042,9 @@ class SBUniversePlugin(Star):
             yield event.plain_result("❌ Token 格式不正确（长度过短），请检查后重试。")
             return
 
-        yield event.plain_result("⏳ 正在验证 Token，请稍候…")
-
+        # 注意：这里不再先 yield「正在验证」。
+        # 某些环境（如 astrbot_enhance_mode 插件）会在 after_message_sent 阶段
+        # 停止事件传播，导致本次事件的第二次 yield 无法送达（表现为发完提示就没反应）。
         client = self._new_client()
         try:
             profile = await fetch_profile(client, token)
@@ -1125,7 +1153,7 @@ class SBUniversePlugin(Star):
         accounts = await self._load_accounts()
         if not accounts:
             yield event.plain_result(
-                "还没有添加任何账号。\n发送 /sb添加 <token> 添加（需私聊）。"
+                "还没有添加任何账号。\n发送 /sb 添加 <token> 添加（需私聊）。"
             )
             return
 
@@ -1145,7 +1173,7 @@ class SBUniversePlugin(Star):
                 f"{index}. {acc.get('role_name') or '未知角色'}\n"
                 f"   Token：{_mask_token(acc.get('token', ''))}｜{status}"
             )
-        lines.append("\n/sb签到 执行日常任务，/sb删除 <序号> 删除账号")
+        lines.append("\n/sb 签到 执行日常任务，/sb 删除 <序号> 删除账号")
         yield event.plain_result("\n".join(lines))
 
     async def _cmd_del(self, event: AstrMessageEvent, target: str = ""):
@@ -1165,7 +1193,7 @@ class SBUniversePlugin(Star):
             if not accounts:
                 has_accounts = False
             else:
-                # 序号与 /sb列表 一致（全局序号）
+                # 序号与 /sb 列表 一致（全局序号）
                 if target.isdigit():
                     index = int(target)
                     if 1 <= index <= len(accounts):
@@ -1188,7 +1216,7 @@ class SBUniversePlugin(Star):
 
         if removed is None:
             yield event.plain_result(
-                f"❌ 未找到账号「{target}」。\n发送 /sb列表 查看序号后再试。"
+                f"❌ 未找到账号「{target}」。\n发送 /sb 列表 查看序号后再试。"
             )
             return
 
@@ -1214,7 +1242,8 @@ class SBUniversePlugin(Star):
         raw = str(event.get_message_str() or "").strip()
         parsed = ""
         lower = raw.lower()
-        for prefix in ("/sb", "sb"):
+        # 兼容 /sb、#sb（部分用户/配置使用 # 作为命令前缀）与裸 sb
+        for prefix in ("/sb", "#sb", "sb"):
             if lower.startswith(prefix):
                 parsed = raw[len(prefix):].strip()
                 break

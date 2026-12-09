@@ -77,6 +77,9 @@ javascript:(()=>{try{const v=localStorage.getItem('ClientToken');if(!v){alert('�
 
 > Token 会在添加时校验有效性，无效/过期会直接拒绝保存。
 > 若 Token 之后失效，插件会自动标记并私聊通知你，重新用 `/sb 添加` 提交新 Token 即可恢复。
+>
+> ⚠️ **300 宇宙重复登录会顶号**：同一账号在其它浏览器/设备再次登录，会让旧 Token 立即失效。
+> 获取 Token 后请勿再次登录；若确实重新登录了，需要重新获取 Token 并用 `/sb 添加` 更新。
 
 ## ⚙️ 配置
 
