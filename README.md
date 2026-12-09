@@ -39,31 +39,44 @@ git clone https://github.com/TokikiriNanaya/astrbot_plugin_sb_universe
 ```
 
 2. 重启 AstrBot 或在插件页点击重载
-3. 私聊机器人发送 `/sb添加 <token>` 添加账号
+3. 私聊机器人发送 `/sb 添加 <token>` 添加账号
 
 依赖：`aiohttp`（AstrBot 已内置）
 
 ## 💬 指令
 
-| 指令 | 别名 | 说明 |
-|------|------|------|
-| `/sb签到` | `sbsign`、`sb任务`、`sbtask` | 执行**全部**日常任务（耗时几分钟） |
-| `/sb添加 <token>` | `sbadd` | 添加账号（**仅私聊**）；同名账号会更新 Token 并恢复执行 |
-| `/sb列表` | `sblist` | 查看所有已添加账号，Token 脱敏 |
-| `/sb删除 <序号>` | `sbdel` | 按序号删除账号（序号同列表），也支持按账号名称 |
-| `/sb帮助` | `sbhelp` | 查看帮助 |
+所有指令统一以 `/sb` + 空格 + 关键字 的形式发送。
 
-> 只有「添加账号」需要在私聊中进行，其余指令群聊/私聊都可以。
-> `/sb签到` 就是完整日常流程（签到、发帖、点赞、关注、购买、共鸣、分享、领奖等），没有另外的"快速签到"。
+| 指令 | 说明 |
+|------|------|
+| `/sb 签到` | 执行**全部**日常任务（耗时几分钟） |
+| `/sb 添加 <token>` | 添加账号（**仅私聊**）；同名账号会更新 Token 并恢复执行 |
+| `/sb 列表` | 查看所有已添加账号，Token 脱敏 |
+| `/sb 删除 <序号>` | 按序号删除账号（序号同列表），也支持按账号名称 |
+| `/sb 获取token教程` | 查看 Token 获取方法（含控制台一键提取脚本） |
+| `/sb 帮助` | 查看帮助（只发 `/sb` 也可以） |
+
+> 只有「添加」需要在私聊中进行，其余指令群聊/私聊都可以。
+> `/sb 签到` 就是完整日常流程（签到、发帖、点赞、关注、购买、共鸣、分享、领奖等），没有另外的"快速签到"。
 
 ## 🔑 获取 Token
 
-1. 浏览器打开 https://300universe.tygms.com 并完成登录
-2. `F12` → Network（网络）→ 任选一条请求
-3. 在 Request Headers 或请求体中找到 `token`（32 位字符串）并复制
-4. 私聊机器人：`/sb添加 <token>`
+发送 `/sb 获取token教程` 可直接查看教程，步骤：
+
+1. 打开浏览器
+2. 登录 300 宇宙 https://300universe.tygms.com/
+3. 按 `F12` 打开开发者工具，切到「控制台 / Console」
+4. 粘贴下面这段代码并回车：
+
+```javascript
+javascript:(()=>{try{const v=localStorage.getItem('ClientToken');if(!v){alert('未找到 ClientToken！请先登录300宇宙，再重试。');return;}const t=document.createElement('textarea');t.value=v;document.body.appendChild(t);t.select();const ok=document.execCommand('copy');t.remove();if(ok)alert('获取成功！ClientToken已复制到剪贴板。');else prompt('请手动复制：',v);}catch(e){alert('获取失败：'+e.message)}})();
+```
+
+5. 提示「获取成功」即已复制到剪贴板（若弹出输入框请手动复制其中内容）
+6. 私聊机器人发送：`/sb 添加 <token>`
 
 > Token 会在添加时校验有效性，无效/过期会直接拒绝保存。
+> 若 Token 之后失效，插件会自动标记并私聊通知你，重新用 `/sb 添加` 提交新 Token 即可恢复。
 
 ## ⚙️ 配置
 
@@ -119,6 +132,14 @@ astrbot_plugin_sb_universe/
 关注任务、图文帖、发帖幂等确认、任务无进展检测等细节逻辑也已一并移植。
 
 ## 📝 更新日志
+
+> 开发阶段版本号固定为 v1.0.0，不再随每次改动递增。
+
+### 未发布
+
+- ✨ 指令统一为 `/sb` + 空格 + 关键字 的形式（如 `/sb 签到`、`/sb 添加 <token>`）
+- ✨ 新增 `/sb 获取token教程`：含控制台一键提取 ClientToken 的脚本
+- 🎛️ 版本号固定为 v1.0.0（开发阶段不做版本迭代）
 
 ### v1.3.0
 

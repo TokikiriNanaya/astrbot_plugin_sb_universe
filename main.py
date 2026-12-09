@@ -66,14 +66,29 @@ STORAGE_KEY = "accounts"
 TASK_POST_TITLE_PREFIX = "这是一个任务帖子"
 TASK_POST_TABS_ID = 401
 
+TOKEN_TUTORIAL = """【获取 Token 教程】
+
+1. 打开浏览器
+2. 登录 300 宇宙 https://300universe.tygms.com/
+3. 按 F12 打开开发者工具，切到「控制台 / Console」
+4. 粘贴下面这段代码并回车：
+
+javascript:(()=>{try{const v=localStorage.getItem('ClientToken');if(!v){alert('未找到 ClientToken！请先登录300宇宙，再重试。');return;}const t=document.createElement('textarea');t.value=v;document.body.appendChild(t);t.select();const ok=document.execCommand('copy');t.remove();if(ok)alert('获取成功！ClientToken已复制到剪贴板。');else prompt('请手动复制：',v);}catch(e){alert('获取失败：'+e.message)}})();
+
+5. 提示「获取成功」即已复制到剪贴板（若弹出输入框请手动复制其中内容）
+6. 私聊发送：/sb 添加 <token>
+
+⚠️ Token 等同于账号登录凭据，请勿发到群聊或提供给他人。"""
+
 HELP_TEXT = """【300英雄宅基地】自动日常任务
 
-📌 指令（仅「添加账号」需要在私聊中进行，其余指令不限）
-• /sb签到          执行全部日常任务
-• /sb添加 <token>  添加账号（仅私聊，避免 Token 泄露）
-• /sb列表          查看已添加的账号
-• /sb删除 <序号>   删除账号
-• /sb帮助          查看本帮助
+📌 指令（仅「添加」需要在私聊中进行，其余不限）
+• /sb 签到       执行全部日常任务
+• /sb 添加 <token>  添加账号（仅私聊；同名账号会更新 Token）
+• /sb 列表       查看已添加的账号
+• /sb 删除 <序号>   删除账号
+• /sb 获取token教程  查看 Token 获取方法
+• /sb 帮助       查看本帮助
 
 📋 日常任务包含
 签到、查询战绩、共鸣引擎、发帖（含图文帖）、浏览、点赞、收藏、评论、
@@ -81,11 +96,6 @@ HELP_TEXT = """【300英雄宅基地】自动日常任务
 
 ⏰ 每天定时自动执行，结果推送到添加账号的私聊
 ⚙️ 执行时间与开关可在 AstrBot WebUI 的插件配置中修改
-
-🔑 获取 Token：
-1. 浏览器打开 https://300universe.tygms.com 并完成登录
-2. 按 F12 → Network（网络）→ 任意请求 → 找到 32 位 token
-3. 私聊发送 /sb添加 <token>
 
 ⚠️ Token 等同于账号登录凭据，请勿发到群聊或提供给他人。"""
 
@@ -946,11 +956,8 @@ class SBUniversePlugin(Star):
     # ------------------------------------------------------------------
     # 指令
     # ------------------------------------------------------------------
-    @filter.command("sb签到", alias={"sbsign", "sb_sign", "sb任务", "sbtask", "sb_task"})
-    async def sb_sign(self, event: AstrMessageEvent):
-        """执行全部日常任务（签到即完整日常，不区分快速/完整两种模式）"""
-        event.stop_event()
-
+    async def _cmd_sign(self, event: AstrMessageEvent):
+        """执行全部日常任务"""
         owner = event.get_sender_id()
         mine = self._owned(await self._load_accounts(), owner)
         # Token 失效的账号已被标记，不再尝试执行
@@ -989,22 +996,19 @@ class SBUniversePlugin(Star):
 
             yield event.plain_result(self._format_reports(results))
 
-    @filter.command("sb添加", alias={"sbadd", "sb_add"})
-    async def sb_add(self, event: AstrMessageEvent, token: str = ""):
-        """添加账号：/sb添加 <token>（仅限私聊）"""
-        event.stop_event()
-
+    async def _cmd_add(self, event: AstrMessageEvent, token: str = ""):
+        """添加账号（仅限私聊）"""
         # 安全限制：Token 是账号凭据，禁止在群聊/公开场合提交
         if not event.is_private_chat():
             yield event.plain_result(
                 "🔒 为防止 Token 泄露，添加账号只能在**私聊**中进行。\n"
-                "请私聊机器人发送 /sb添加 <token>。"
+                "请私聊机器人发送：/sb 添加 <token>"
             )
             return
 
         token = token.strip().strip('"').strip("'").replace(" ", "").replace("\n", "")
         if not token:
-            yield event.plain_result("用法：/sb添加 <token>\n获取方式见 /sb帮助")
+            yield event.plain_result("用法：/sb 添加 <token>\n获取方式见：/sb 获取token教程")
             return
 
         if len(token) < 16:
@@ -1105,7 +1109,7 @@ class SBUniversePlugin(Star):
         role_id = profile.get("role_id") or "-"
         account_id = profile.get("account_id") or "-"
         title = "已更新 Token" if updated else "添加成功"
-        tip = "该账号已恢复自动执行。" if updated else "发送 /sb签到 执行日常任务。"
+        tip = "该账号已恢复自动执行。" if updated else "发送 /sb 签到 执行日常任务。"
         yield event.plain_result(
             f"✅ {title}！\n"
             f"账号名称：{role_name}\n"
@@ -1116,11 +1120,8 @@ class SBUniversePlugin(Star):
             f"{tip}"
         )
 
-    @filter.command("sb列表", alias={"sblist", "sb_list"})
-    async def sb_list(self, event: AstrMessageEvent):
+    async def _cmd_list(self, event: AstrMessageEvent):
         """查看已添加的全部账号"""
-        event.stop_event()
-
         accounts = await self._load_accounts()
         if not accounts:
             yield event.plain_result(
@@ -1147,14 +1148,11 @@ class SBUniversePlugin(Star):
         lines.append("\n/sb签到 执行日常任务，/sb删除 <序号> 删除账号")
         yield event.plain_result("\n".join(lines))
 
-    @filter.command("sb删除", alias={"sbdel", "sb_del"})
-    async def sb_del(self, event: AstrMessageEvent, target: str = ""):
-        """删除账号：/sb删除 <序号>（序号同 /sb列表）"""
-        event.stop_event()
-
+    async def _cmd_del(self, event: AstrMessageEvent, target: str = ""):
+        """删除账号：/sb 删除 <序号>（序号同 /sb 列表）"""
         target = target.strip()
         if not target:
-            yield event.plain_result("用法：/sb删除 <序号>\n序号可通过 /sb列表 查看。")
+            yield event.plain_result("用法：/sb 删除 <序号>\n序号可通过 /sb 列表 查看。")
             return
 
         removed: Optional[dict] = None
@@ -1203,11 +1201,69 @@ class SBUniversePlugin(Star):
             f"剩余 {remaining} 个账号。"
         )
 
-    @filter.command("sb帮助", alias={"sbhelp", "sb_help"})
-    async def sb_help(self, event: AstrMessageEvent):
-        """查看使用帮助"""
+    # ------------------------------------------------------------------
+    # 指令统一入口：/sb <关键字> [参数]
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _extract_args(event: AstrMessageEvent, keyword: str = "") -> str:
+        """取出 /sb 之后的参数文本
+
+        AstrBot 按空格切分命令参数，长参数（如 token）有被截断的风险，
+        因此优先从完整消息文本中剥离命令前缀，取不到时回退到注入的 keyword。
+        """
+        raw = str(event.get_message_str() or "").strip()
+        parsed = ""
+        lower = raw.lower()
+        for prefix in ("/sb", "sb"):
+            if lower.startswith(prefix):
+                parsed = raw[len(prefix):].strip()
+                break
+
+        injected = str(keyword or "").strip()
+        if not injected:
+            return parsed
+        # 两者取更完整的一个
+        return max((parsed, injected), key=len)
+
+    @filter.command("sb")
+    async def sb_entry(self, event: AstrMessageEvent, keyword: str = ""):
+        """统一入口：/sb 签到 | 列表 | 添加 <token> | 删除 <序号> | 获取token教程"""
         event.stop_event()
-        yield event.plain_result(HELP_TEXT)
+
+        args = self._extract_args(event, keyword)
+        parts = args.split(maxsplit=1)
+        sub = parts[0].strip().lower() if parts else ""
+        arg = parts[1].strip() if len(parts) > 1 else ""
+
+        if sub in ("", "帮助", "help", "?", "菜单", "指令"):
+            yield event.plain_result(HELP_TEXT)
+            return
+
+        if sub in ("教程", "token", "获取token", "获取token教程", "token教程", "gettoken"):
+            yield event.plain_result(TOKEN_TUTORIAL)
+            return
+
+        if sub in ("签到", "sign", "任务", "task"):
+            async for result in self._cmd_sign(event):
+                yield result
+            return
+
+        if sub in ("添加", "add"):
+            async for result in self._cmd_add(event, arg):
+                yield result
+            return
+
+        if sub in ("列表", "list", "ls"):
+            async for result in self._cmd_list(event):
+                yield result
+            return
+
+        if sub in ("删除", "del", "delete", "rm", "移除"):
+            async for result in self._cmd_del(event, arg):
+                yield result
+            return
+
+        yield event.plain_result(f"❓ 未识别的指令：{parts[0] if parts else args}\n\n{HELP_TEXT}")
 
     # ------------------------------------------------------------------
     # 每日自动任务
