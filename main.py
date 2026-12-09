@@ -100,7 +100,7 @@ HELP_TEXT = """【300英雄宅基地】自动日常任务
 签到、查询战绩、共鸣引擎、发帖（含图文帖）、浏览、点赞、收藏、评论、
 关注（关注后自动取关）、购买道具、分享帖子/战绩、任务缺口闭环补足、领取全部奖励
 
-⏰ 每天定时自动执行，结果推送到添加账号的私聊
+⏰ 每天定时自动执行（默认静默，只记录日志，可在配置中开启结果推送）
 ⚙️ 执行时间与开关可在 AstrBot WebUI 的插件配置中修改
 
 ⚠️ Token 等同于账号登录凭据，请勿发到群聊或提供给他人。"""
@@ -1363,7 +1363,9 @@ class SBUniversePlugin(Star):
 
         self.logger.info("[SB] 自动任务完成：\n" + self._format_reports(results))
 
-        if not self.config.get("push_result", True):
+        # 自动任务默认不推送结果（只写日志）；需要推送时把配置 push_result 打开
+        if not self.config.get("push_result", False):
+            self.logger.info("[SB] 自动任务结果仅记录日志（push_result 未开启）")
             return
 
         # 按用户分组推送，避免把别人的账号信息发给你

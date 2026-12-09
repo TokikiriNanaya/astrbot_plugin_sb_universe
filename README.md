@@ -1,4 +1,4 @@
-# 300英雄宅基地自动任务（AstrBot 插件）
+# 300宇宙签到（AstrBot 插件）
 
 每日自动完成宅基地日常任务，支持多账号。由 [sb-universe](https://github.com/TokikiriNanaya/sb-universe) 脚本项目完整移植重构而来，**功能与脚本版一致**。
 
@@ -26,7 +26,8 @@
 - 🔐 **Token 仅限私聊添加**：Token 等同于账号登录凭据，群聊中一律拒绝；其余指令不限场合
 - 🚨 **Token 失效处理**：检测到失效即标记该账号、私聊通知添加者，并停止后续执行，直到重新添加新 Token
 - 🏷️ **账号名称回显**：添加成功会返回账号名称、角色ID、账号ID 与脱敏 Token
-- ⏰ **每日定时**：结果自动推送到添加账号的私聊（走 AstrBot 自带推送）
+- ⏰ **每日定时**：默认静默执行（只记录日志），需要时可在配置中开启结果推送
+- 📩 **手动才回复**：`/sb 签到` 会回复完整执行结果；自动任务不发消息打扰
 - 📅 **当天去重**：同一天重启 AstrBot 不会重复执行
 
 ## 📦 安装
@@ -89,7 +90,7 @@ javascript:(()=>{try{const v=localStorage.getItem('ClientToken');if(!v){alert('�
 |--------|------|--------|------|
 | `auto_sign_enable` | bool | `true` | 是否每天自动执行完整任务 |
 | `auto_sign_time` | string | `08:00` | 自动执行时间（24 小时制，服务器时区） |
-| `push_result` | bool | `true` | 完成后推送到添加账号的私聊 |
+| `push_result` | bool | `false` | 自动任务完成后是否私聊推送结果（默认关闭，只记日志） |
 | `monthly_reward_ids` | list | `["2001","2002","2003","2004"]` | 月度累计签到奖励 ID（字符串列表），清空则不领取 |
 | `notify_token_invalid` | bool | `true` | Token 失效时私聊通知添加者 |
 | `resonance_reward_id` | string | `3003` | 共鸣引擎奖励任务 ID，留空关闭 |
@@ -140,6 +141,8 @@ astrbot_plugin_sb_universe/
 
 ### 未发布
 
+- 🏷️ 插件显示名改为「300宇宙签到」
+- 🔕 自动任务默认不推送结果（`push_result` 默认关闭，仅记录日志）；手动 `/sb 签到` 仍回复完整结果
 - ✨ 指令统一为 `/sb` + 空格 + 关键字 的形式（如 `/sb 签到`、`/sb 添加 <token>`）
 - ✨ 新增 `/sb 获取token教程`：含控制台一键提取 ClientToken 的脚本
 - 🎛️ 版本号固定为 v1.0.0（开发阶段不做版本迭代）

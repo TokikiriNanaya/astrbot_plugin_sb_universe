@@ -12,7 +12,8 @@
   "push_result": {
     "description": "自动任务完成后推送到添加账号的私聊会话",
     "type": "bool",
-    "default": true
+    "default": false,
+    "hint": "默认关闭：自动任务只记录日志、不打扰会话；手动执行 /sb 签到 始终会回复结果"
   },
   "monthly_reward_ids": {
     "description": "月度累计签到奖励ID（3天/7天/15天/28天）",

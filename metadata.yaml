@@ -1,5 +1,5 @@
 name: astrbot_plugin_sb_universe
-display_name: 300英雄宅基地
+display_name: 300宇宙签到
 desc: 300英雄宅基地（300宇宙）每日自动任务：签到、发帖（含图文帖）、浏览、点赞、收藏、评论、关注、购买、共鸣引擎、分享与领奖。支持多账号，token 仅限私聊添加，结果自动推送到私聊。
 version: "v1.0.0"
 author: Kiriya
