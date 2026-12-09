@@ -14,6 +14,9 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.util
+import os
+import sys
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -21,8 +24,32 @@ from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, register
 
-import sb_api
-from sb_api import (
+# ---------------------------------------------------------------------------
+# 加载同目录 sb_api 模块
+#
+# AstrBot 通过 `__import__("data.plugins.<目录名>.main")` 以**包路径**加载插件，
+# 并不会把插件目录加入 sys.path，因此不能直接写 `import sb_api`（会 ModuleNotFoundError）。
+# 这里按「相对导入 → 顶层导入 → 按文件路径加载」三级回退，兼容包导入、
+# 直接运行脚本、以及插件目录被改名等各种情况。
+# ---------------------------------------------------------------------------
+try:                                    # 常规情况：作为包的一部分被导入
+    from . import sb_api
+except ImportError:                     # main.py 被当作顶层脚本执行
+    try:
+        import sb_api
+    except ImportError:                 # sys.path 中找不到，按文件路径加载
+        _sb_api_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sb_api.py")
+        _spec = importlib.util.spec_from_file_location(
+            "astrbot_plugin_sb_universe.sb_api", _sb_api_path
+        )
+        sb_api = importlib.util.module_from_spec(_spec)
+        _spec.loader.exec_module(sb_api)
+
+# 注册顶层模块名，供下面的 from sb_api import 使用；
+# 每次重载都强制覆盖，避免热重载后仍引用旧模块对象
+sys.modules["sb_api"] = sb_api
+
+from sb_api import (           # noqa: E402  （必须在 sb_api 加载之后）
     SBClient,
     SBError,
     SignResult,
