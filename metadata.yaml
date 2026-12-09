@@ -1,0 +1,6 @@
+name: astrbot_plugin_sb_universe
+display_name: 300英雄宅基地签到
+desc: 300英雄宅基地（300宇宙）每日自动签到，支持多账号；token 仅限私聊添加，签到结果自动推送到私聊。
+version: "v1.0.0"
+author: Kiriya
+repo: https://github.com/TokikiriNanaya/astrbot_plugin_sb_universe
