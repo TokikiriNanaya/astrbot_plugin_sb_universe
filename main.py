@@ -203,28 +203,44 @@ class TaskRunner:
         # 4. 清理残留任务帖
         await self._task_cleanup_stale_posts()
 
-        # 5. 发帖（今日有图文帖任务则带图）
-        need_image = await self._task_need_image_post()
-        post_id = await self._task_create_post(with_image=need_image)
-
-        # 6. 帖子相关操作（浏览 → 点赞 → 收藏 → 评论 → 删除）
-        if post_id:
-            viewed = await self._task_view_post_with_retry(post_id)
-            if viewed:
-                await self._task_like(post_id)
-                await self._task_collect(post_id)
-                await self._task_comment(post_id)
-            else:
-                self._log_step("浏览帖子", False, "重试后仍失败，跳过点赞/收藏/评论")
-            await self._task_delete_post(post_id)
+        # 5. 按今日任务缺口决定是否发帖（无相关任务就不发，避免无意义刷帖）
+        task_data = await self._get_task_data()
+        if task_data:
+            gaps = sb_api.calc_task_gaps(task_data)
+            need_post = any(
+                gaps.get(k, 0) > 0
+                for k in ("publish", "post_image", "view", "like", "collect")
+            )
+            need_image = gaps.get("post_image", 0) > 0
         else:
-            self._log_step("发帖", False, "重试后仍未成功，跳过帖子相关操作")
+            # 任务列表获取失败时退回旧行为：照常发帖
+            need_post, need_image = True, False
 
-        # 7. 购买道具
+        post_id = None
+        if need_post:
+            post_id = await self._task_create_post(with_image=need_image)
+            if post_id:
+                viewed = await self._task_view_post_with_retry(post_id)
+                if viewed:
+                    await self._task_like(post_id)
+                    await self._task_collect(post_id)
+                    await self._task_comment(post_id)
+                else:
+                    self._log_step("浏览帖子", False, "重试后仍失败，跳过点赞/收藏/评论")
+            else:
+                self._log_step("发帖", False, "重试后仍未成功，跳过帖子相关操作")
+        else:
+            self.log.info("[SB] 今日无发帖/浏览/点赞/收藏任务，跳过发帖")
+
+        # 6. 购买道具
         await self._task_buy_item()
 
-        # 8. 任务缺口闭环补足
-        await self._task_fulfill_daily_tasks()
+        # 7. 任务缺口闭环补足（分享任务可复用上面的帖子作为源帖）
+        await self._task_fulfill_daily_tasks(reuse_post_id=post_id)
+
+        # 8. 删除主流程帖子
+        if post_id:
+            await self._task_delete_post(post_id)
 
         # 9. 领取全部奖励
         await self._task_claim_monthly_rewards()
@@ -421,9 +437,14 @@ class TaskRunner:
         await sb_api.delete_post(self.client, self.token, post_id)
         await self._pause()
 
-    async def _task_share_post(self) -> bool:
-        """分享帖子：发源帖 → 转发 → 删除两个帖"""
-        source_id = await self._task_create_post(with_image=False)
+    async def _task_share_post(self, reuse_post_id: Optional[int] = None) -> bool:
+        """分享帖子：源帖 → 转发 → 删除
+
+        传入 reuse_post_id（主流程已发的帖子）时直接复用它作为源帖，不再新发一帖；
+        复用时不删除源帖，留给主流程统一删除。
+        """
+        reused = reuse_post_id is not None
+        source_id = reuse_post_id if reused else await self._task_create_post(with_image=False)
         if not source_id:
             return False
 
@@ -441,8 +462,9 @@ class TaskRunner:
         if share_id:
             await sb_api.delete_post(self.client, self.token, share_id)
             await self._pause()
-        await sb_api.delete_post(self.client, self.token, source_id)
-        await self._pause()
+        if not reused:
+            await sb_api.delete_post(self.client, self.token, source_id)
+            await self._pause()
         return bool(share_id)
 
     # ------------------------------------------------------------------
@@ -454,13 +476,6 @@ class TaskRunner:
         except (NetworkError, SBError) as e:
             self.log.warning(f"[SB] 获取任务列表失败: {e}")
             return None
-
-    async def _task_need_image_post(self) -> bool:
-        """今日是否有待完成的图文帖任务（决定主流程发帖是否带图）"""
-        task_data = await self._get_task_data()
-        if not task_data:
-            return False
-        return sb_api.calc_task_gaps(task_data).get("post_image", 0) > 0
 
     async def _fetch_follow_gap(self) -> Optional[int]:
         task_data = await self._get_task_data()
@@ -529,8 +544,12 @@ class TaskRunner:
         else:
             self._log_step("关注补足", False, "候选作者均不可用或已关注过")
 
-    async def _task_fulfill_daily_tasks(self) -> None:
-        """任务闭环：检查 → 补足 → 复查，最多 3 轮；缺口无进展则停止补足该类型"""
+    async def _task_fulfill_daily_tasks(self, reuse_post_id: Optional[int] = None) -> None:
+        """任务闭环：检查 → 补足 → 复查，最多 3 轮；缺口无进展则停止补足该类型
+
+        Args:
+            reuse_post_id: 主流程已发的帖子ID，分享帖子任务可直接复用为源帖（少发一帖）
+        """
         max_rounds = 3
         stubborn: set[str] = set()
         prev_gaps: Optional[dict] = None
@@ -564,7 +583,8 @@ class TaskRunner:
                 return
 
             self.log.info(f"[SB] 第{round_idx}轮任务缺口: {gaps}")
-            await self._execute_fulfillment(gaps, task_data)
+            await self._execute_fulfillment(gaps, task_data, reuse_post_id)
+            reuse_post_id = None        # 主流程帖只复用一次
             prev_gaps = gaps
 
             if round_idx == max_rounds:
@@ -573,7 +593,8 @@ class TaskRunner:
 
         self._log_step("任务补足", False, f"仍有未完成: {', '.join(summary)}")
 
-    async def _execute_fulfillment(self, gaps: dict, task_data: dict) -> None:
+    async def _execute_fulfillment(self, gaps: dict, task_data: dict,
+                                   reuse_post_id: Optional[int] = None) -> None:
         """按缺口执行补足动作"""
         # 1. 签到补足（daily_sign>0 表示今日已签到）
         if gaps["sign"] > 0:
@@ -642,10 +663,11 @@ class TaskRunner:
         if remaining > 0:
             self.log.warning(f"[SB] 新帖不足以覆盖浏览/点赞/收藏，仍有 {remaining} 次未补足")
 
-        # 6. 分享帖子
+        # 6. 分享帖子（有主流程帖时复用它作为源帖，不再单独发源帖）
         for _ in range(gaps["share_post"]):
-            if not await self._task_share_post():
+            if not await self._task_share_post(reuse_post_id):
                 break
+            reuse_post_id = None        # 只复用一次
 
         # 7. 分享战绩（TASK_ACTION 上报）
         for _ in range(gaps["share_record"]):
